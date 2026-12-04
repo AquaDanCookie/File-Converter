@@ -27,7 +27,8 @@ fi
 
 # ------------------------------------------------------------------- build
 echo "Building release binary (this can take a minute)…"
-cargo build --release --manifest-path "$SCRIPT_DIR/Cargo.toml"
+# Pin the target dir so a CARGO_TARGET_DIR set elsewhere can't move the binary.
+cargo build --release --manifest-path "$SCRIPT_DIR/Cargo.toml" --target-dir "$SCRIPT_DIR/target"
 
 # ------------------------------------------------------------------ launcher
 mkdir -p "$HOME/.local/bin"
@@ -37,6 +38,11 @@ rm -f "$HOME/.local/bin/fileconverter"
 install -Dm755 "$SCRIPT_DIR/target/release/fileconverter" "$HOME/.local/bin/fileconverter"
 BIN_PATH="$HOME/.local/bin/fileconverter"
 echo "OK  $BIN_PATH"
+
+# Exec= value for the .desktop files: quoted per the Desktop Entry spec so a
+# home folder with spaces works, then escaped for use as a sed replacement.
+DESKTOP_EXEC="\"$(printf '%s' "$BIN_PATH" | sed 's/[\\"`$]/\\&/g')\""
+SED_EXEC="$(printf '%s' "$DESKTOP_EXEC" | sed 's/[\\|&]/\\&/g')"
 
 case ":$PATH:" in
     *":$HOME/.local/bin:"*) : ;;
@@ -57,7 +63,7 @@ echo "OK  icons:   ~/.local/share/icons/hicolor/*/apps/fileconverter.png"
 
 # -------------------------------------------------------- application entry
 mkdir -p "$HOME/.local/share/applications"
-sed "s|@LOCALBIN@|$BIN_PATH|" "$APP_DESKTOP" \
+sed "s|@LOCALBIN@|$SED_EXEC|" "$APP_DESKTOP" \
     > "$HOME/.local/share/applications/fileconverter.desktop"
 echo "OK  app menu entry: ~/.local/share/applications/fileconverter.desktop"
 
@@ -80,19 +86,19 @@ _guess_service_dir() {
     fi
     if [ -d "$HOME/.local/share/kio/servicemenu-download" ] || \
        command -v kf5-config >/dev/null 2>&1; then
-        eval "$1=\"$HOME/.local/share/kio/servicemenu-download\""
+        printf -v "$1" '%s' "$HOME/.local/share/kio/servicemenu-download"
         return
     fi
     if [ -d "$HOME/.local/share/kservices5" ] || \
        [ -d "/usr/share/kservices5/ServiceMenus" ]; then
-        eval "$1=\"$HOME/.local/share/kservices5/ServiceMenus\""
+        printf -v "$1" '%s' "$HOME/.local/share/kservices5/ServiceMenus"
         return
     fi
-    eval "$1=\"$HOME/.local/share/kio/servicemenus\""
+    printf -v "$1" '%s' "$HOME/.local/share/kio/servicemenus"
 }
 _guess_service_dir SERVICE_DIR
 mkdir -p "$SERVICE_DIR"
-sed "s|@LOCALBIN@|$BIN_PATH|" "$SERVICE_DESKTOP" \
+sed "s|@LOCALBIN@|$SED_EXEC|" "$SERVICE_DESKTOP" \
     > "$SERVICE_DIR/fileconverter.desktop"
 chmod +x "$SERVICE_DIR/fileconverter.desktop"
 echo "OK  Dolphin service menu: $SERVICE_DIR/fileconverter.desktop"

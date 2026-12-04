@@ -27,21 +27,12 @@ pub struct Options {
     pub max_size: Option<f64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CategoryDefaults {
     pub format: Option<String>,
     #[serde(flatten)]
     pub options: Options,
-}
-
-impl Default for CategoryDefaults {
-    fn default() -> Self {
-        Self {
-            format: None,
-            options: Options::default(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -344,8 +335,10 @@ mod tests {
 
     #[test]
     fn migrates_old_shipped_values_to_auto() {
-        let mut data = PresetFile::default();
-        data.version = 1;
+        let mut data = PresetFile {
+            version: 1,
+            ..PresetFile::default()
+        };
         data.defaults.audio.options.bitrate = Some(192);
         data.defaults.video.options.crf = Some(23);
         data.defaults.image.options.quality = Some(92);
@@ -358,8 +351,10 @@ mod tests {
 
     #[test]
     fn user_values_survive_migration() {
-        let mut data = PresetFile::default();
-        data.version = 1;
+        let mut data = PresetFile {
+            version: 1,
+            ..PresetFile::default()
+        };
         data.defaults.audio.options.bitrate = Some(320);
         migrate(&mut data);
         assert_eq!(data.defaults.audio.options.bitrate, Some(320));

@@ -1,23 +1,28 @@
 //! Native desktop GUI (egui/eframe).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use eframe::egui;
+use eframe::egui::{
+    self, Align, FontFamily, Key, Layout, Margin, Modifiers, RichText, Sense, Stroke, StrokeKind,
+    TextStyle, TextWrapMode, Ui,
+};
 
 use crate::engine::{self, ConversionResult, Job, ProgressFn, Status};
 use crate::presets::{Options, PresetStore};
+use crate::theme::{self, Palette};
 use crate::{matrix, probe};
 
 #[derive(Clone)]
 struct FileEntry {
     path: PathBuf,
     category: Option<&'static str>,
+    size: Option<u64>,
 }
 
 #[derive(Default, Clone)]
@@ -39,10 +44,21 @@ struct PendingDialog {
     level: rfd::MessageLevel,
 }
 
+struct RunSummary {
+    converted: usize,
+    skipped: usize,
+    failed: usize,
+    cancelled: bool,
+    report: String,
+    folder: Option<PathBuf>,
+}
+
 struct ConverterApp {
+    ctx: egui::Context,
     store: PresetStore,
     files: Vec<FileEntry>,
     selected: usize,
+    focus_row: Option<PathBuf>,
     output_dir: Option<PathBuf>,
 
     targets: Vec<String>,
@@ -70,24 +86,32 @@ struct ConverterApp {
     doc_max_size: String,
 
     info_cache: HashMap<PathBuf, String>,
-    info_text: String,
+    info_pending: HashSet<PathBuf>,
+    info_tx: Sender<(PathBuf, String)>,
+    info_rx: Receiver<(PathBuf, String)>,
     auto_hints: AutoHints,
 
     busy: bool,
     progress: f32,
     status: String,
+    last_run: Option<RunSummary>,
     cancel: Arc<AtomicBool>,
     receiver: Option<Receiver<WorkerMsg>>,
     dialog: Option<PendingDialog>,
+    dialog_painted: bool,
 }
 
 impl ConverterApp {
     fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>) -> Self {
+        theme::install(&cc.egui_ctx);
         cc.egui_ctx.set_theme(egui::ThemePreference::System);
+        let (info_tx, info_rx) = mpsc::channel();
         let mut app = Self {
+            ctx: cc.egui_ctx.clone(),
             store: PresetStore::load(),
             files: Vec::new(),
             selected: 0,
+            focus_row: None,
             output_dir: None,
             targets: Vec::new(),
             target_cats: BTreeMap::new(),
@@ -108,14 +132,18 @@ impl ConverterApp {
             image_max_size: String::new(),
             doc_max_size: String::new(),
             info_cache: HashMap::new(),
-            info_text: String::new(),
+            info_pending: HashSet::new(),
+            info_tx,
+            info_rx,
             auto_hints: AutoHints::default(),
             busy: false,
             progress: 0.0,
             status: String::new(),
+            last_run: None,
             cancel: Arc::new(AtomicBool::new(false)),
             receiver: None,
             dialog: None,
+            dialog_painted: false,
         };
         if !paths.is_empty() {
             app.add_files(paths);
@@ -129,11 +157,17 @@ impl ConverterApp {
         let already_selected = self.selected;
         let mut added = 0;
         for path in paths {
-            if !path.exists() || self.files.iter().any(|entry| entry.path == path) {
+            let path = std::path::absolute(&path).unwrap_or(path);
+            if !path.is_file() || self.files.iter().any(|entry| entry.path == path) {
                 continue;
             }
             let category = matrix::detect_category(&path);
-            self.files.push(FileEntry { path, category });
+            let size = std::fs::metadata(&path).ok().map(|meta| meta.len());
+            self.files.push(FileEntry {
+                path,
+                category,
+                size,
+            });
             added += 1;
         }
         if added == 0 {
@@ -154,10 +188,10 @@ impl ConverterApp {
         }
         if self.files.is_empty() {
             self.selected = 0;
-            self.info_text.clear();
         } else {
             self.selected = self.selected.min(self.files.len() - 1);
         }
+        self.focus_row = self.selected_entry().map(|entry| entry.path.clone());
         self.rebuild_targets();
         self.refresh_info();
     }
@@ -165,7 +199,6 @@ impl ConverterApp {
     fn clear_files(&mut self) {
         self.files.clear();
         self.selected = 0;
-        self.info_text.clear();
         self.targets.clear();
         self.target_cats.clear();
         self.target.clear();
@@ -238,18 +271,44 @@ impl ConverterApp {
             .or_else(|| self.selected_entry().map(|entry| entry.path.as_path()))
     }
 
+    fn convertible_count(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|entry| {
+                entry
+                    .category
+                    .map(|category| matrix::allows_target(category, &self.target))
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
     fn refresh_info(&mut self) {
-        let Some(entry) = self.selected_entry() else {
-            self.info_text.clear();
-            return;
-        };
-        let path = entry.path.clone();
-        if !self.info_cache.contains_key(&path) {
-            self.info_cache
-                .insert(path.clone(), engine::media_info_text(&path));
+        if let Some(path) = self.selected_entry().map(|entry| entry.path.clone()) {
+            self.request_info(path);
         }
-        self.info_text = self.info_cache.get(&path).cloned().unwrap_or_default();
         self.refresh_auto_hints();
+    }
+
+    /// mediainfo can take a second on large videos, so it runs off the UI thread.
+    fn request_info(&mut self, path: PathBuf) {
+        if self.info_cache.contains_key(&path) || !self.info_pending.insert(path.clone()) {
+            return;
+        }
+        let sender = self.info_tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let text = engine::media_info_text(&path);
+            let _ = sender.send((path, text));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_info(&mut self) {
+        while let Ok((path, text)) = self.info_rx.try_recv() {
+            self.info_pending.remove(&path);
+            self.info_cache.insert(path, text);
+        }
     }
 
     fn refresh_auto_hints(&mut self) {
@@ -285,7 +344,7 @@ impl ConverterApp {
             && self
                 .target_cats
                 .get(fmt)
-                .map(|categories| categories.iter().any(|item| *item == "Image"))
+                .map(|categories| categories.contains(&"Image"))
                 .unwrap_or(false)
         {
             return "Image".into();
@@ -408,6 +467,33 @@ impl ConverterApp {
 
     // ------------------------------------------------------------ options
 
+    fn max_size_field(&self) -> Option<&str> {
+        match self
+            .option_category(&self.target)
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "audio" => Some(&self.audio_max_size),
+            "video" => Some(&self.video_max_size),
+            "image" => Some(&self.image_max_size),
+            "document" => Some(&self.doc_max_size),
+            _ => None,
+        }
+    }
+
+    fn max_size_invalid(&self) -> bool {
+        self.max_size_field()
+            .map(|text| !text.trim().is_empty() && parse_max_size(text).is_none())
+            .unwrap_or(false)
+    }
+
+    fn can_convert(&self) -> bool {
+        !self.busy
+            && !self.target.is_empty()
+            && self.convertible_count() > 0
+            && !self.max_size_invalid()
+    }
+
     fn collect_options(&self) -> Options {
         let category = self.option_category(&self.target).to_ascii_lowercase();
         let mut options = Options::default();
@@ -456,6 +542,9 @@ impl ConverterApp {
             });
             return;
         }
+        if self.max_size_invalid() {
+            return;
+        }
 
         let outdir = one_time_outdir.or_else(|| self.output_dir.clone());
         if let Some(directory) = &outdir {
@@ -477,12 +566,7 @@ impl ConverterApp {
         let mut jobs = Vec::new();
         let mut skipped = Vec::new();
         for entry in &self.files {
-            let name = entry
-                .path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+            let name = file_name(&entry.path);
             match entry.category {
                 None => skipped.push(format!("{name}: unsupported input format")),
                 Some(category) if !matrix::allows_target(category, &target) => {
@@ -530,18 +614,23 @@ impl ConverterApp {
 
         self.busy = true;
         self.progress = 0.0;
-        self.status = "Starting...".into();
+        self.status = "Starting…".into();
+        self.last_run = None;
         self.cancel.store(false, Ordering::SeqCst);
 
         let (sender, receiver) = mpsc::channel();
         let progress_sender = sender.clone();
         let cancel = Arc::clone(&self.cancel);
+        let ctx = self.ctx.clone();
         let progress: Arc<ProgressFn> = Arc::new(move |pct, message| {
             let _ = progress_sender.send(WorkerMsg::Progress(pct, message));
+            ctx.request_repaint();
         });
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let results = engine::run_batch(jobs, cancel, progress, 2);
             let _ = sender.send(WorkerMsg::Done(results));
+            ctx.request_repaint();
         });
         self.receiver = Some(receiver);
     }
@@ -549,7 +638,7 @@ impl ConverterApp {
     fn stop(&mut self) {
         if self.busy {
             self.cancel.store(true, Ordering::SeqCst);
-            self.status = "Cancelling...".into();
+            self.status = "Cancelling…".into();
         }
     }
 
@@ -569,7 +658,9 @@ impl ConverterApp {
             match message {
                 WorkerMsg::Progress(pct, text) => {
                     self.progress = pct as f32;
-                    self.status = text;
+                    if !self.cancel.load(Ordering::SeqCst) {
+                        self.status = strip_percent(&text).to_string();
+                    }
                 }
                 WorkerMsg::Done(results) => finished = Some(results),
             }
@@ -579,35 +670,29 @@ impl ConverterApp {
             self.finish(results);
         }
         if self.busy {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 
     fn finish(&mut self, results: Vec<ConversionResult>) {
         self.busy = false;
         self.progress = 100.0;
-        self.status = "Finished.".into();
+        self.status.clear();
 
         let mut ok = Vec::new();
         let mut skipped = Vec::new();
         let mut failed = Vec::new();
+        let mut folders: Vec<PathBuf> = Vec::new();
         for result in results {
-            let source = result
-                .job
-                .source
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+            let source = file_name(&result.job.source);
             match result.status {
                 Status::Ok => {
-                    let output = result
-                        .output
-                        .as_ref()
-                        .and_then(|path| path.file_name())
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
+                    let output = result.output.as_deref().map(file_name).unwrap_or_default();
+                    if let Some(parent) = result.output.as_deref().and_then(Path::parent) {
+                        if !folders.iter().any(|folder| folder == parent) {
+                            folders.push(parent.to_path_buf());
+                        }
+                    }
                     ok.push(format!(
                         "{source} -> {output}{}",
                         engine::quality_note(&result.job)
@@ -615,14 +700,7 @@ impl ConverterApp {
                 }
                 Status::Skipped => skipped.push(format!("{source}: {}", result.message)),
                 Status::Cancelled => failed.push(format!("{source}: cancelled")),
-                Status::Error => failed.push(format!(
-                    "{source}: {}",
-                    if result.message.is_empty() {
-                        "failed"
-                    } else {
-                        &result.message
-                    }
-                )),
+                Status::Error => failed.push(format!("{source}: {}", short_error(&result.message))),
             }
         }
 
@@ -642,15 +720,51 @@ impl ConverterApp {
         if lines.is_empty() {
             lines.push("Nothing was converted.".into());
         }
+
+        let cancelled = self.cancel.load(Ordering::SeqCst);
+        let summary = RunSummary {
+            converted: ok.len(),
+            skipped: skipped.len(),
+            failed: failed.len(),
+            cancelled,
+            report: lines.join("\n"),
+            folder: folders.into_iter().next(),
+        };
+        // A clean run is reported in the window; problems also get a dialog
+        // so they are not missed.
+        if !cancelled && (summary.failed > 0 || summary.skipped > 0) {
+            self.show_report(&summary);
+        }
+        self.last_run = Some(summary);
+    }
+
+    fn show_report(&mut self, summary: &RunSummary) {
         self.dialog = Some(PendingDialog {
-            title: "File Converter - finished".into(),
-            text: lines.join("\n"),
-            level: if failed.is_empty() {
-                rfd::MessageLevel::Info
-            } else {
+            title: "File Converter - report".into(),
+            text: summary.report.clone(),
+            level: if summary.failed > 0 {
                 rfd::MessageLevel::Warning
+            } else {
+                rfd::MessageLevel::Info
             },
         });
+    }
+
+    fn open_folder(&mut self, folder: PathBuf) {
+        match std::process::Command::new("xdg-open").arg(&folder).spawn() {
+            Ok(mut child) => {
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(error) => {
+                self.dialog = Some(PendingDialog {
+                    title: "File Converter".into(),
+                    text: format!("Could not open {}:\n{error}", folder.display()),
+                    level: rfd::MessageLevel::Warning,
+                });
+            }
+        }
     }
 
     // ------------------------------------------------------------------ UI
@@ -658,433 +772,648 @@ impl ConverterApp {
     fn show_files(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("files_panel")
             .resizable(true)
-            .default_height(180.0)
-            .min_height(100.0)
+            .default_height(220.0)
+            .min_height(130.0)
+            .frame(panel_frame(ctx))
             .show(ctx, |ui| {
-                ui.add_space(4.0);
+                let palette = theme::palette(ui.visuals());
                 ui.horizontal(|ui| {
                     ui.heading("Files");
-                    ui.add_space(8.0);
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Add files…"))
-                        .clicked()
-                    {
-                        self.pick_files();
+                    if !self.files.is_empty() {
+                        ui.label(RichText::new(self.files_summary()).color(palette.muted));
                     }
-                    if ui
-                        .add_enabled(
-                            !self.busy && !self.files.is_empty(),
-                            egui::Button::new("Remove"),
-                        )
-                        .clicked()
-                    {
-                        self.remove_selected();
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.busy && !self.files.is_empty(),
-                            egui::Button::new("Clear"),
-                        )
-                        .clicked()
-                    {
-                        self.clear_files();
-                    }
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.files.is_empty() {
-                            ui.weak(
-                                "Drop files here or use 'Add files…'. Supported: audio, \
-                                 video, images, PDF and Office documents.",
-                            );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let has_files = !self.files.is_empty();
+                        if ui
+                            .add_enabled(!self.busy && has_files, egui::Button::new("Clear"))
+                            .on_hover_text("Remove every file from the list")
+                            .clicked()
+                        {
+                            self.clear_files();
                         }
-                        let files = self.files.clone();
-                        let mut clicked = None;
-                        for (index, entry) in files.iter().enumerate() {
-                            let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
-                            let label =
-                                format!("{name}    [{}]", entry.category.unwrap_or("unsupported"));
-                            let response = ui.selectable_label(self.selected == index, label);
-                            if response.clicked() {
-                                clicked = Some(index);
-                            }
-                            if entry.category.is_none() {
-                                response.on_hover_text("Unsupported input format");
-                            }
+                        if ui
+                            .add_enabled(!self.busy && has_files, egui::Button::new("Remove"))
+                            .on_hover_text("Remove the selected file (Delete)")
+                            .clicked()
+                        {
+                            self.remove_selected();
                         }
-                        if let Some(index) = clicked {
-                            self.selected = index;
-                            self.refresh_info();
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new("Add files…"))
+                            .on_hover_text("Ctrl+O")
+                            .clicked()
+                        {
+                            self.pick_files();
                         }
                     });
+                });
+                ui.add_space(4.0);
+                well_frame(&palette).show(ui, |ui| {
+                    if self.files.is_empty() {
+                        self.empty_drop_zone(ui, &palette);
+                    } else {
+                        self.file_rows(ui, &palette);
+                    }
+                });
             });
+    }
+
+    fn files_summary(&self) -> String {
+        let total: u64 = self.files.iter().filter_map(|entry| entry.size).sum();
+        format!(
+            "{}, {}",
+            plural(self.files.len(), "file", "files"),
+            format_size(total)
+        )
+    }
+
+    fn empty_drop_zone(&mut self, ui: &mut Ui, palette: &Palette) {
+        let rect = ui.available_rect_before_wrap();
+        let response = ui
+            .allocate_rect(rect, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, !self.busy, "Add files")
+        });
+        let painter = ui.painter();
+        if response.hovered() {
+            painter.rect_filled(rect, 4, palette.row_hover);
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                rect.shrink(1.0),
+                4,
+                ui.visuals().widgets.active.bg_stroke,
+                StrokeKind::Inside,
+            );
+        }
+
+        let wrap = (rect.width() - 32.0).max(80.0);
+        let title = egui::WidgetText::from(
+            RichText::new("Drop files here")
+                .color(palette.text)
+                .family(FontFamily::Name(theme::BOLD.into())),
+        )
+        .into_galley(ui, Some(TextWrapMode::Wrap), wrap, TextStyle::Body);
+        let detail = egui::WidgetText::from(
+            RichText::new(
+                "or click to browse. Audio, video, images, PDF and Office documents are supported.",
+            )
+            .color(palette.muted),
+        )
+        .into_galley(ui, Some(TextWrapMode::Wrap), wrap, TextStyle::Body);
+        let gap = 4.0;
+        let top = rect.center().y - (title.size().y + gap + detail.size().y) / 2.0;
+        let title_pos = egui::pos2(rect.center().x - title.size().x / 2.0, top);
+        let detail_pos = egui::pos2(
+            rect.center().x - detail.size().x / 2.0,
+            top + title.size().y + gap,
+        );
+        painter.galley(title_pos, title, palette.text);
+        painter.galley(detail_pos, detail, palette.muted);
+
+        if response.clicked() && !self.busy {
+            self.pick_files();
+        }
+    }
+
+    fn file_rows(&mut self, ui: &mut Ui, palette: &Palette) {
+        let mut select = None;
+        let mut remove = false;
+        let focus_row = self.focus_row.take();
+        let last = self.files.len().saturating_sub(1);
+        egui::ScrollArea::vertical()
+            .id_salt("files_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for (index, entry) in self.files.iter().enumerate() {
+                    let response =
+                        file_row(ui, entry, index == self.selected, &self.target, palette);
+                    if focus_row.as_ref() == Some(&entry.path) {
+                        response.request_focus();
+                        response.scroll_to_me(None);
+                    }
+                    if response.clicked() {
+                        select = Some(index);
+                        // So arrow keys and Delete work after a mouse click.
+                        response.request_focus();
+                    }
+                    if !response.has_focus() {
+                        continue;
+                    }
+                    // The list handles Up/Down itself instead of egui's
+                    // spatial focus movement, so the selection moves too.
+                    ui.memory_mut(|memory| {
+                        memory.set_focus_lock_filter(
+                            response.id,
+                            egui::EventFilter {
+                                vertical_arrows: true,
+                                ..Default::default()
+                            },
+                        )
+                    });
+                    let (up, down, delete) = ui.input(|input| {
+                        (
+                            input.key_pressed(Key::ArrowUp),
+                            input.key_pressed(Key::ArrowDown),
+                            input.key_pressed(Key::Delete),
+                        )
+                    });
+                    if up {
+                        select = Some(index.saturating_sub(1));
+                    } else if down {
+                        select = Some((index + 1).min(last));
+                    } else if delete {
+                        select = Some(index);
+                        remove = true;
+                    }
+                }
+            });
+        if let Some(index) = select {
+            if index != self.selected {
+                self.selected = index;
+                self.focus_row = Some(self.files[index].path.clone());
+                self.refresh_info();
+            }
+        }
+        if remove && !self.busy {
+            self.remove_selected();
+        }
     }
 
     fn show_options(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("options_panel")
-            .resizable(true)
-            .default_height(340.0)
-            .min_height(180.0)
+            .resizable(false)
+            .frame(panel_frame(ctx))
             .show(ctx, |ui| {
-                ui.add_space(4.0);
-                let presets = self.store.presets().to_vec();
-                let selected_name = if self.preset_index == 0 {
-                    "Defaults".to_string()
-                } else {
-                    presets
-                        .get(self.preset_index - 1)
-                        .map(|preset| preset.name.clone())
-                        .unwrap_or_else(|| "Defaults".into())
-                };
-                let mut preset_index = self.preset_index;
-                ui.horizontal(|ui| {
-                    ui.label("Presets:");
-                    egui::ComboBox::from_id_salt("preset_combo")
-                        .selected_text(selected_name)
-                        .width(260.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut preset_index, 0, "Defaults");
-                            for (index, preset) in presets.iter().enumerate() {
-                                ui.selectable_value(
-                                    &mut preset_index,
-                                    index + 1,
-                                    &preset.name,
-                                );
-                            }
-                        });
-                    if ui.button("Reload").clicked() {
-                        self.store.reload();
-                        self.preset_index = 0;
-                        self.rebuild_targets();
-                        if let Some(error) = self.store.error.clone() {
-                            self.dialog = Some(PendingDialog {
-                                title: "Presets".into(),
-                                text: format!(
-                                    "Could not read presets.json:\n{error}\nUsing built-in defaults."
-                                ),
-                                level: rfd::MessageLevel::Warning,
-                            });
-                        }
-                    }
-                });
-                if preset_index != self.preset_index {
-                    self.preset_index = preset_index;
-                    self.apply_preset(preset_index);
+                let palette = theme::palette(ui.visuals());
+                ui.heading("Output");
+                ui.add_space(2.0);
+                if self.targets.is_empty() {
+                    ui.label(
+                        RichText::new("Add a file to choose what to convert it to.")
+                            .color(palette.muted),
+                    );
+                    return;
                 }
-
-                let targets = self.targets.clone();
-                let mut target = self.target.clone();
-                ui.horizontal(|ui| {
-                    ui.label("Convert to:");
-                    egui::ComboBox::from_id_salt("target_combo")
-                        .selected_text(target.to_ascii_uppercase())
-                        .width(180.0)
-                        .show_ui(ui, |ui| {
-                            for format in &targets {
-                                ui.selectable_value(
-                                    &mut target,
-                                    format.clone(),
-                                    format.to_ascii_uppercase(),
-                                );
-                            }
-                        });
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    egui::Grid::new("options_grid")
+                        .num_columns(2)
+                        .spacing([18.0, 8.0])
+                        .min_col_width(104.0)
+                        .show(ui, |ui| self.options_rows(ui, &palette));
                 });
-                if target != self.target && !target.is_empty() {
-                    self.target = target;
-                    self.preset_index = 0;
-                    self.apply_defaults();
-                    self.refresh_auto_hints();
-                }
 
-                ui.separator();
-                let category = self.option_category(&self.target).to_ascii_lowercase();
-                ui.add_enabled_ui(!self.busy, |ui| match category.as_str() {
+                let hint = match self
+                    .option_category(&self.target)
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
                     "audio" => {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Bitrate:");
-                            let mut bitrate = self.audio_bitrate;
-                            egui::ComboBox::from_id_salt("bitrate_combo")
-                                .selected_text(match bitrate {
-                                    None => "Auto (match source)".to_string(),
-                                    Some(rate) => format!("{rate} kbps"),
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut bitrate,
-                                        None,
-                                        "Auto (match source)",
-                                    );
-                                    for rate in engine::AUDIO_BITRATE_OPTIONS {
-                                        ui.selectable_value(
-                                            &mut bitrate,
-                                            Some(*rate),
-                                            format!("{rate} kbps"),
-                                        );
-                                    }
-                                });
-                            self.audio_bitrate = bitrate;
-
-                            ui.add_space(12.0);
-                            ui.label("Sample Rate:");
-                            let mut sample_rate = self.sample_rate;
-                            egui::ComboBox::from_id_salt("sample_rate_combo")
-                                .selected_text(match sample_rate {
-                                    None => "Keep Source".to_string(),
-                                    Some(hz) => format!(
-                                        "{} kHz",
-                                        engine::format_number(hz as f64 / 1000.0)
-                                    ),
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut sample_rate,
-                                        None,
-                                        "Keep Source",
-                                    );
-                                    for hz in engine::AUDIO_SAMPLE_RATES {
-                                        ui.selectable_value(
-                                            &mut sample_rate,
-                                            Some(*hz),
-                                            format!(
-                                                "{} kHz",
-                                                engine::format_number(*hz as f64 / 1000.0)
-                                            ),
-                                        );
-                                    }
-                                });
-                            self.sample_rate = sample_rate;
-                        });
-                        if self.audio_bitrate.is_none() {
-                            let hint = match (
-                                self.auto_hints.audio_kbps,
-                                self.auto_hints.audio_source_bps,
-                            ) {
-                                (Some(target), Some(source)) => format!(
-                                    "Auto -> {target} kbps (source {:.0} kbps)",
-                                    source / 1000.0
-                                ),
-                                (Some(target), None) => {
-                                    format!("Auto -> {target} kbps")
-                                }
-                                _ => {
-                                    "Auto -> 192 kbps (source bitrate unavailable)".into()
-                                }
-                            };
-                            ui.weak(hint);
-                        }
-                        max_size_row(ui, &mut self.audio_max_size);
+                        "Max file size works with lossy formats. FLAC and WAV are lossless, \
+                         so they cannot be shrunk to fit."
                     }
                     "video" => {
-                        let mut cbr = self.rate_control_cbr;
-                        ui.horizontal(|ui| {
-                            ui.label("Rate Control:");
-                            ui.selectable_value(&mut cbr, false, "Adaptive (CRF)");
-                            ui.selectable_value(&mut cbr, true, "Constant Bitrate");
-                        });
-                        self.rate_control_cbr = cbr;
-                        if cbr {
-                            ui.horizontal(|ui| {
-                                ui.label("Video Bitrate:");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.vbitrate)
-                                        .range(50..=100_000)
-                                        .suffix(" kbps"),
-                                );
-                            });
-                        } else {
-                            let mut auto = self.crf_auto;
-                            ui.checkbox(&mut auto, "Auto (match source)");
-                            self.crf_auto = auto;
-                            ui.add_enabled_ui(!self.crf_auto, |ui| {
-                                ui.add(
-                                    egui::Slider::new(&mut self.crf, 0..=51).text("CRF"),
-                                );
-                            });
-                            if self.crf_auto {
-                                let hint = self
-                                    .auto_hints
-                                    .video_crf
-                                    .map(|crf| format!("Auto -> CRF {crf}"))
-                                    .unwrap_or_else(|| "Auto -> CRF 23".into());
-                                ui.weak(hint);
-                            }
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("Preset:");
-                            let mut preset = self.preset.clone();
-                            egui::ComboBox::from_id_salt("video_preset_combo")
-                                .selected_text(preset.clone())
-                                .show_ui(ui, |ui| {
-                                    for name in engine::VIDEO_PRESETS {
-                                        ui.selectable_value(
-                                            &mut preset,
-                                            (*name).to_string(),
-                                            *name,
-                                        );
-                                    }
-                                });
-                            self.preset = preset;
-                        });
-                        max_size_row(ui, &mut self.video_max_size);
+                        "With a max file size, video and audio are encoded in two passes \
+                         to fit under it without dropping frames."
                     }
-                    "image" => {
-                        ui.add(
-                            egui::Slider::new(&mut self.scale, 25..=100)
-                                .text("Scale %"),
-                        );
-                        let mut auto = self.quality_auto;
-                        ui.checkbox(&mut auto, "Auto (match source)");
-                        self.quality_auto = auto;
-                        ui.add_enabled_ui(!self.quality_auto, |ui| {
-                            ui.add(
-                                egui::Slider::new(&mut self.quality, 1..=100)
-                                    .text("Quality"),
-                            );
-                        });
-                        if self.quality_auto {
-                            let hint = self
-                                .auto_hints
-                                .image_quality
-                                .map(|quality| format!("Auto -> quality {quality}"))
-                                .unwrap_or_else(|| "Auto -> quality 95".into());
-                            ui.weak(hint);
-                        }
-                        max_size_row(ui, &mut self.image_max_size);
-                    }
+                    "image" => "With a max file size, quality is lowered first, then the scale.",
                     "document" => {
-                        max_size_row(ui, &mut self.doc_max_size);
-                    }
-                    _ => {
-                        ui.weak("Add supported files to choose a target format.");
-                    }
-                });
-
-                let hint = match category.as_str() {
-                    "audio" => {
-                        "Auto matches the source quality. Max File Size is \
-                         enforced for lossy targets; FLAC/WAV cannot be shrunk."
-                    }
-                    "video" => {
-                        "Adaptive (CRF) keeps quality constant. With a Max File \
-                         Size set, video and audio are compressed together in two \
-                         passes to fit under the cap without dropping frames."
-                    }
-                    "image" => {
-                        "Scale 100% keeps the original size. With a Max File \
-                         Size set, quality is lowered first, then the scale."
-                    }
-                    "document" => {
-                        "With a Max File Size set, the PDF is re-compressed \
+                        "With a max file size, the PDF is recompressed with Ghostscript \
                          until it fits."
                     }
                     _ => "",
                 };
                 if !hint.is_empty() {
-                    ui.add_space(2.0);
-                    ui.weak(hint);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(hint).color(palette.muted));
                 }
             });
     }
 
-    fn show_media(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("media_panel")
-            .resizable(true)
-            .default_height(170.0)
-            .min_height(70.0)
-            .show(ctx, |ui| {
-                ui.add_space(4.0);
-                ui.heading("Media Info");
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.info_text.is_empty() {
-                            ui.weak("Select a file in the list to see its media information.");
-                        } else {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&self.info_text).monospace())
-                                    .wrap(),
-                            );
-                        }
+    fn options_rows(&mut self, ui: &mut Ui, palette: &Palette) {
+        let targets = self.targets.clone();
+        let mut target = self.target.clone();
+        ui.label("Convert to");
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("target_combo")
+                .selected_text(target.to_ascii_uppercase())
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    for format in &targets {
+                        ui.selectable_value(
+                            &mut target,
+                            format.clone(),
+                            format.to_ascii_uppercase(),
+                        );
+                    }
+                });
+            let convertible = self.convertible_count();
+            if convertible < self.files.len() {
+                ui.label(
+                    RichText::new(format!(
+                        "{} of {} can be converted",
+                        convertible,
+                        plural(self.files.len(), "file", "files")
+                    ))
+                    .color(palette.muted),
+                );
+            }
+        });
+        ui.end_row();
+        if target != self.target && !target.is_empty() {
+            self.target = target;
+            self.preset_index = 0;
+            self.apply_defaults();
+            self.refresh_auto_hints();
+        }
+
+        let presets = self.store.presets().to_vec();
+        let selected_name = presets
+            .get(self.preset_index.wrapping_sub(1))
+            .map(|preset| preset.name.clone())
+            .unwrap_or_else(|| "Defaults".into());
+        let mut preset_index = self.preset_index;
+        ui.label("Preset");
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("preset_combo")
+                .selected_text(selected_name)
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut preset_index, 0, "Defaults");
+                    for (index, preset) in presets.iter().enumerate() {
+                        ui.selectable_value(&mut preset_index, index + 1, &preset.name);
+                    }
+                });
+            if ui
+                .button("Reload")
+                .on_hover_text("Read ~/.config/file-converter/presets.json again")
+                .clicked()
+            {
+                self.store.reload();
+                self.preset_index = 0;
+                preset_index = 0;
+                self.rebuild_targets();
+                if let Some(error) = self.store.error.clone() {
+                    self.dialog = Some(PendingDialog {
+                        title: "Presets".into(),
+                        text: format!(
+                            "Could not read presets.json:\n{error}\nUsing built-in defaults."
+                        ),
+                        level: rfd::MessageLevel::Warning,
                     });
+                }
+            }
+        });
+        ui.end_row();
+        if preset_index != self.preset_index {
+            self.preset_index = preset_index;
+            self.apply_preset(preset_index);
+        }
+
+        let category = self.option_category(&self.target).to_ascii_lowercase();
+        match category.as_str() {
+            "audio" => self.audio_rows(ui, palette),
+            "video" => self.video_rows(ui, palette),
+            "image" => self.image_rows(ui, palette),
+            "document" => max_size_row(ui, &mut self.doc_max_size, palette),
+            _ => {}
+        }
+    }
+
+    fn audio_rows(&mut self, ui: &mut Ui, palette: &Palette) {
+        ui.label("Bitrate");
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("bitrate_combo")
+                .selected_text(match self.audio_bitrate {
+                    None => "Match source".to_string(),
+                    Some(rate) => format!("{rate} kbps"),
+                })
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.audio_bitrate, None, "Match source");
+                    for rate in engine::AUDIO_BITRATE_OPTIONS {
+                        ui.selectable_value(
+                            &mut self.audio_bitrate,
+                            Some(*rate),
+                            format!("{rate} kbps"),
+                        );
+                    }
+                });
+            if self.audio_bitrate.is_none() {
+                let hint = match (self.auto_hints.audio_kbps, self.auto_hints.audio_source_bps) {
+                    (Some(target), Some(source)) => {
+                        format!("{target} kbps (source is {:.0} kbps)", source / 1000.0)
+                    }
+                    (Some(target), None) => format!("{target} kbps"),
+                    _ => "192 kbps (source bitrate unknown)".into(),
+                };
+                ui.label(RichText::new(hint).color(palette.muted));
+            }
+        });
+        ui.end_row();
+
+        ui.label("Sample rate");
+        egui::ComboBox::from_id_salt("sample_rate_combo")
+            .selected_text(match self.sample_rate {
+                None => "Keep source".to_string(),
+                Some(hz) => khz(hz),
+            })
+            .width(140.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.sample_rate, None, "Keep source");
+                for hz in engine::AUDIO_SAMPLE_RATES {
+                    ui.selectable_value(&mut self.sample_rate, Some(*hz), khz(*hz));
+                }
+            });
+        ui.end_row();
+
+        max_size_row(ui, &mut self.audio_max_size, palette);
+    }
+
+    fn video_rows(&mut self, ui: &mut Ui, palette: &Palette) {
+        ui.label("Rate control");
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut self.rate_control_cbr, false, "Constant quality (CRF)");
+            ui.radio_value(&mut self.rate_control_cbr, true, "Constant bitrate");
+        });
+        ui.end_row();
+
+        if self.rate_control_cbr {
+            ui.label("Video bitrate");
+            ui.add(
+                egui::DragValue::new(&mut self.vbitrate)
+                    .range(50..=100_000)
+                    .speed(10.0)
+                    .suffix(" kbps"),
+            );
+            ui.end_row();
+        } else {
+            ui.label("Quality");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.crf_auto, "Match source");
+                if self.crf_auto {
+                    let crf = self.auto_hints.video_crf.unwrap_or(23);
+                    ui.label(RichText::new(format!("CRF {crf}")).color(palette.muted));
+                } else {
+                    ui.add(egui::Slider::new(&mut self.crf, 0..=51).text("CRF"))
+                        .on_hover_text("Lower is higher quality and a bigger file. 23 is typical.");
+                }
+            });
+            ui.end_row();
+        }
+
+        ui.label("Encoder speed");
+        egui::ComboBox::from_id_salt("video_preset_combo")
+            .selected_text(self.preset.clone())
+            .width(140.0)
+            .show_ui(ui, |ui| {
+                for name in engine::VIDEO_PRESETS {
+                    ui.selectable_value(&mut self.preset, (*name).to_string(), *name);
+                }
+            })
+            .response
+            .on_hover_text("Slower presets give smaller files at the same quality.");
+        ui.end_row();
+
+        max_size_row(ui, &mut self.video_max_size, palette);
+    }
+
+    fn image_rows(&mut self, ui: &mut Ui, palette: &Palette) {
+        ui.label("Scale");
+        ui.add(egui::Slider::new(&mut self.scale, 25..=100).suffix(" %"));
+        ui.end_row();
+
+        ui.label("Quality");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.quality_auto, "Match source");
+            if self.quality_auto {
+                let quality = self.auto_hints.image_quality.unwrap_or(95);
+                ui.label(RichText::new(format!("{quality} of 100")).color(palette.muted));
+            } else {
+                ui.add(egui::Slider::new(&mut self.quality, 1..=100));
+            }
+        });
+        ui.end_row();
+
+        max_size_row(ui, &mut self.image_max_size, palette);
+    }
+
+    fn show_details(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(panel_frame(ctx))
+            .show(ctx, |ui| {
+                let palette = theme::palette(ui.visuals());
+                let entry = self.selected_entry().cloned();
+                ui.horizontal(|ui| {
+                    ui.heading("Details");
+                    if let Some(entry) = &entry {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(file_name(&entry.path)).color(palette.muted),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+                well_frame(&palette).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("details_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_space(4.0);
+                            let Some(entry) = entry else {
+                                ui.label(
+                                    RichText::new(
+                                        "Select a file to see its format, streams and bitrate.",
+                                    )
+                                    .color(palette.muted),
+                                );
+                                return;
+                            };
+                            match self.info_cache.get(&entry.path) {
+                                Some(text) => info_view(ui, text, &palette),
+                                None => {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("Reading media info…")
+                                                .color(palette.muted),
+                                        );
+                                    });
+                                }
+                            }
+                        });
+                });
             });
     }
 
     fn show_footer(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("footer_panel").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.add(egui::ProgressBar::new(self.progress / 100.0).show_percentage());
-            if !self.status.is_empty() {
-                ui.weak(&self.status);
-            }
-            ui.horizontal(|ui| {
-                ui.label("Save to:");
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Output folder..."))
-                    .on_hover_text("Choose where converted files are written")
-                    .clicked()
-                {
-                    self.pick_output_dir();
-                }
-                if self.output_dir.is_some()
-                    && ui
-                        .add_enabled(!self.busy, egui::Button::new("Reset"))
-                        .on_hover_text("Save next to each source file")
-                        .clicked()
-                {
-                    self.output_dir = None;
-                }
-                let destination = self
-                    .output_dir
-                    .as_deref()
-                    .map(display_dir)
-                    .unwrap_or_else(|| "Same folder as source".into());
-                let response = ui.add(
-                    egui::Label::new(egui::RichText::new(destination.as_str()).monospace())
-                        .truncate(),
-                );
-                if self.output_dir.is_some() {
-                    response.on_hover_text(destination);
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !self.busy && !self.targets.is_empty(),
-                        egui::Button::new("Convert"),
-                    )
-                    .clicked()
-                {
-                    self.start();
-                }
-                if ui
-                    .add_enabled(
-                        !self.busy && !self.targets.is_empty(),
-                        egui::Button::new("Convert to folder..."),
-                    )
-                    .on_hover_text(
-                        "Choose a folder and convert immediately; does not change Save to",
-                    )
-                    .clicked()
-                {
-                    self.start_one_time();
-                }
-                if ui
-                    .add_enabled(self.busy, egui::Button::new("Cancel"))
-                    .clicked()
-                {
-                    self.stop();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        egui::TopBottomPanel::bottom("footer_panel")
+            .frame(panel_frame(ctx))
+            .show(ctx, |ui| {
+                let palette = theme::palette(ui.visuals());
+
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.output_dir.is_some()
+                            && ui
+                                .add_enabled(!self.busy, egui::Button::new("Use source folder"))
+                                .on_hover_text("Save each file next to its original")
+                                .clicked()
+                        {
+                            self.output_dir = None;
+                        }
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new("Change…"))
+                            .on_hover_text("Choose where converted files are written")
+                            .clicked()
+                        {
+                            self.pick_output_dir();
+                        }
+                        // Same layout as the path so both labels share one centre line.
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.label("Save to:");
+                            let destination = self
+                                .output_dir
+                                .as_deref()
+                                .map(display_dir)
+                                .unwrap_or_else(|| "Same folder as each source file".into());
+                            let response =
+                                ui.add(egui::Label::new(RichText::new(&destination)).truncate());
+                            if self.output_dir.is_some() {
+                                response.on_hover_text(destination);
+                            }
+                        });
+                    });
+                });
+
+                if self.busy {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(format!("{:.0}%", self.progress.clamp(0.0, 100.0)));
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&self.status).color(palette.muted),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                    });
+                    progress_bar(ui, self.progress / 100.0, &palette);
+                } else if let Some(summary) = &self.last_run {
+                    ui.add_space(6.0);
+                    let (text, color) = run_summary_text(summary, &palette);
+                    let mut report = false;
+                    let mut open = None;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(text).color(color));
+                        if ui.button("Show report").clicked() {
+                            report = true;
+                        }
+                        if let Some(folder) = &summary.folder {
+                            if ui
+                                .button("Open folder")
+                                .on_hover_text(folder.display().to_string())
+                                .clicked()
+                            {
+                                open = Some(folder.clone());
+                            }
+                        }
+                    });
+                    if report {
+                        if let Some(summary) = self.last_run.take() {
+                            self.show_report(&summary);
+                            self.last_run = Some(summary);
+                        }
                     }
+                    if let Some(folder) = open {
+                        self.open_folder(folder);
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.busy {
+                            let cancelling = self.cancel.load(Ordering::SeqCst);
+                            if ui
+                                .add_enabled(
+                                    !cancelling,
+                                    egui::Button::new("Cancel").min_size(egui::vec2(132.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                self.stop();
+                            }
+                        } else {
+                            let label = if self.target.is_empty() {
+                                "Convert".to_string()
+                            } else {
+                                format!("Convert to {}", self.target.to_ascii_uppercase())
+                            };
+                            if ui
+                                .add_enabled(self.can_convert(), theme::primary_button(ui, &label))
+                                .on_hover_text("Ctrl+Enter")
+                                .clicked()
+                            {
+                                self.start();
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                self.can_convert(),
+                                egui::Button::new("Convert to folder…")
+                                    .min_size(egui::vec2(0.0, 30.0)),
+                            )
+                            .on_hover_text("Pick a folder for this run only")
+                            .clicked()
+                        {
+                            self.start_one_time();
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let (text, color) = self.ready_text(&palette);
+                            ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
+                        });
+                    });
                 });
             });
-            ui.add_space(4.0);
-        });
+    }
+
+    fn ready_text(&self, palette: &Palette) -> (String, egui::Color32) {
+        if self.max_size_invalid() {
+            return ("Fix the max file size to continue.".into(), palette.error);
+        }
+        if self.files.is_empty() {
+            return ("No files added yet.".into(), palette.muted);
+        }
+        let convertible = self.convertible_count();
+        if convertible == 0 {
+            return (
+                "None of these files can be converted.".into(),
+                palette.error,
+            );
+        }
+        (
+            format!("{} ready", plural(convertible, "file", "files")),
+            palette.muted,
+        )
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let open = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::O));
+        if open && !self.busy {
+            self.pick_files();
+        }
+        let convert = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Enter));
+        if convert && self.can_convert() {
+            self.start();
+        }
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
@@ -1096,12 +1425,50 @@ impl ConverterApp {
                 .filter_map(|file| file.path.clone())
                 .collect()
         });
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && !self.busy {
             self.add_files(dropped);
         }
     }
 
-    fn flush_dialog(&mut self) {
+    fn show_drop_overlay(&self, ctx: &egui::Context) {
+        if self.busy || ctx.input(|input| input.raw.hovered_files.is_empty()) {
+            return;
+        }
+        let palette = theme::palette(&ctx.style().visuals);
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("drop_overlay"),
+        ));
+        let screen = ctx.screen_rect();
+        let surface = ctx.style().visuals.panel_fill;
+        painter.rect_filled(screen, 0, surface.gamma_multiply(0.92));
+        painter.rect_stroke(
+            screen.shrink(10.0),
+            8,
+            Stroke::new(2.0_f32, palette.accent),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            screen.center(),
+            egui::Align2::CENTER_CENTER,
+            "Drop to add files",
+            egui::FontId::new(18.0, FontFamily::Name(theme::BOLD.into())),
+            palette.text,
+        );
+    }
+
+    fn flush_dialog(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_none() {
+            return;
+        }
+        // The native dialog blocks this thread. Paint one more frame first so
+        // the window behind it shows the current state, not the last one.
+        if !self.dialog_painted {
+            self.dialog_painted = true;
+            ctx.request_repaint();
+            return;
+        }
+        self.dialog_painted = false;
         if let Some(dialog) = self.dialog.take() {
             rfd::MessageDialog::new()
                 .set_title(dialog.title)
@@ -1115,13 +1482,317 @@ impl ConverterApp {
 impl eframe::App for ConverterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker(ctx);
+        self.poll_info();
         self.handle_dropped_files(ctx);
+        self.handle_shortcuts(ctx);
         self.show_files(ctx);
         self.show_options(ctx);
-        self.show_media(ctx);
         self.show_footer(ctx);
-        egui::CentralPanel::default().show(ctx, |_ui| {});
-        self.flush_dialog();
+        self.show_details(ctx);
+        self.show_drop_overlay(ctx);
+        self.flush_dialog(ctx);
+    }
+}
+
+// ------------------------------------------------------------------ widgets
+
+fn panel_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::side_top_panel(&ctx.style()).inner_margin(Margin::symmetric(16, 12))
+}
+
+fn well_frame(palette: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(palette.well)
+        .stroke(Stroke::new(1.0_f32, palette.well_stroke))
+        .corner_radius(6)
+        .inner_margin(Margin::same(4))
+}
+
+fn file_row(
+    ui: &mut Ui,
+    entry: &FileEntry,
+    selected: bool,
+    target: &str,
+    palette: &Palette,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
+    let id = egui::Id::new(("file_row", &entry.path));
+    let response = ui.interact(rect, id, Sense::click());
+    let name = file_name(&entry.path);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &name)
+    });
+
+    let (status, status_color) = match entry.category {
+        None => ("Unsupported format".to_string(), palette.error),
+        Some(category) if !target.is_empty() && !matrix::allows_target(category, target) => (
+            format!("{category}, can't become {}", target.to_ascii_uppercase()),
+            palette.muted,
+        ),
+        Some(category) => (
+            match entry.size {
+                Some(size) => format!("{category} · {}", format_size(size)),
+                None => category.to_string(),
+            },
+            palette.muted,
+        ),
+    };
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if selected {
+            painter.rect_filled(rect, 4, palette.row_selected);
+        } else if response.hovered() {
+            painter.rect_filled(rect, 4, palette.row_hover);
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                rect,
+                4,
+                ui.visuals().widgets.active.bg_stroke,
+                StrokeKind::Inside,
+            );
+        }
+
+        let (name_color, status_color) = if selected {
+            (palette.row_selected_text, palette.row_selected_text)
+        } else {
+            (palette.text, status_color)
+        };
+        let padding = 10.0;
+        let status_galley = egui::WidgetText::from(RichText::new(status).color(status_color))
+            .into_galley(
+                ui,
+                Some(TextWrapMode::Extend),
+                f32::INFINITY,
+                TextStyle::Body,
+            );
+        let name_width = (rect.width() - status_galley.size().x - padding * 3.0).max(40.0);
+        let name_galley = egui::WidgetText::from(RichText::new(&name).color(name_color))
+            .into_galley(
+                ui,
+                Some(TextWrapMode::Truncate),
+                name_width,
+                TextStyle::Body,
+            );
+
+        let name_pos = egui::pos2(
+            rect.left() + padding,
+            rect.center().y - name_galley.size().y / 2.0,
+        );
+        let status_pos = egui::pos2(
+            rect.right() - padding - status_galley.size().x,
+            rect.center().y - status_galley.size().y / 2.0,
+        );
+        painter.galley(name_pos, name_galley, name_color);
+        painter.galley(status_pos, status_galley, status_color);
+    }
+
+    response.on_hover_text(entry.path.display().to_string())
+}
+
+fn max_size_row(ui: &mut Ui, value: &mut String, palette: &Palette) {
+    ui.label("Max file size");
+    ui.horizontal(|ui| {
+        let invalid = !value.trim().is_empty() && parse_max_size(value).is_none();
+        let mut edit = egui::TextEdit::singleline(value)
+            .desired_width(110.0)
+            .hint_text("No limit");
+        if invalid {
+            edit = edit.text_color(palette.error);
+        }
+        ui.add(edit)
+            .on_hover_text("Plain numbers are MB. GB, MiB and GiB also work.");
+        if invalid {
+            ui.label(RichText::new("Use a number like 20, 1.5 GB or 500 MiB").color(palette.error));
+        } else {
+            ui.label(RichText::new("MB").color(palette.muted));
+        }
+    });
+    ui.end_row();
+}
+
+fn progress_bar(ui: &mut Ui, fraction: f32, palette: &Palette) {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), Sense::hover());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::ProgressIndicator,
+            true,
+            "Conversion progress",
+        )
+    });
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3, palette.track);
+    let mut filled = rect;
+    filled.set_width(rect.width() * fraction.clamp(0.0, 1.0));
+    if filled.width() > 0.5 {
+        painter.rect_filled(filled, 3, palette.accent);
+    }
+}
+
+fn run_summary_text(summary: &RunSummary, palette: &Palette) -> (String, egui::Color32) {
+    if summary.cancelled {
+        let text = if summary.converted > 0 {
+            format!(
+                "Cancelled after converting {}.",
+                plural(summary.converted, "file", "files")
+            )
+        } else {
+            "Cancelled.".to_string()
+        };
+        return (text, palette.muted);
+    }
+    let mut parts = Vec::new();
+    if summary.converted > 0 {
+        parts.push(format!(
+            "Converted {}",
+            plural(summary.converted, "file", "files")
+        ));
+    }
+    if summary.skipped > 0 {
+        parts.push(format!("{} skipped", summary.skipped));
+    }
+    if summary.failed > 0 {
+        parts.push(format!("{} failed", summary.failed));
+    }
+    if parts.is_empty() {
+        return ("Nothing was converted.".into(), palette.muted);
+    }
+    let color = if summary.failed > 0 {
+        palette.error
+    } else {
+        palette.text
+    };
+    (format!("{}.", parts.join(", ")), color)
+}
+
+enum InfoLine<'a> {
+    Section(&'a str),
+    Field(&'a str, &'a str),
+}
+
+/// mediainfo prints "Key   : value" lines under section names. Anything
+/// else (ffprobe, ImageMagick, `file`) is shown as plain monospace text.
+fn parse_info(text: &str) -> Option<Vec<InfoLine<'_>>> {
+    let mut lines = Vec::new();
+    let mut fields = 0;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(" : ") {
+            lines.push(InfoLine::Field(key.trim(), value.trim()));
+            fields += 1;
+        } else if !trimmed.contains(':') {
+            lines.push(InfoLine::Section(trimmed));
+        } else {
+            return None;
+        }
+    }
+    (fields > 0).then_some(lines)
+}
+
+/// A section name and the key/value rows under it.
+type InfoGroup<'a> = (Option<&'a str>, Vec<(&'a str, &'a str)>);
+
+fn info_view(ui: &mut Ui, text: &str, palette: &Palette) {
+    let Some(lines) = parse_info(text) else {
+        ui.add(egui::Label::new(RichText::new(text).monospace()).wrap());
+        return;
+    };
+    let mut groups: Vec<InfoGroup<'_>> = Vec::new();
+    for line in lines {
+        match line {
+            InfoLine::Section(name) => groups.push((Some(name), Vec::new())),
+            InfoLine::Field(key, value) => {
+                if groups.is_empty() {
+                    groups.push((None, Vec::new()));
+                }
+                if let Some((_, fields)) = groups.last_mut() {
+                    fields.push((key, value));
+                }
+            }
+        }
+    }
+    for (index, (section, fields)) in groups.iter().enumerate() {
+        if index > 0 {
+            ui.add_space(8.0);
+        }
+        if let Some(section) = section {
+            ui.label(RichText::new(*section).family(FontFamily::Name(theme::BOLD.into())));
+        }
+        egui::Grid::new(("info_grid", index))
+            .num_columns(2)
+            .spacing([16.0, 3.0])
+            .min_col_width(170.0)
+            .show(ui, |ui| {
+                for (key, value) in fields {
+                    ui.label(RichText::new(*key).color(palette.muted));
+                    ui.add(egui::Label::new(*value).wrap());
+                    ui.end_row();
+                }
+            });
+    }
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Tools print a page of diagnostics; the last few lines carry the reason.
+fn short_error(message: &str) -> String {
+    let lines: Vec<&str> = message
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return "failed".into();
+    }
+    lines[lines.len().saturating_sub(3)..].join("\n    ")
+}
+
+/// The footer shows the percentage on its own, so drop the engine's ": 15%".
+fn strip_percent(text: &str) -> &str {
+    match text.rsplit_once(": ") {
+        Some((head, tail))
+            if tail.ends_with('%')
+                && tail[..tail.len() - 1]
+                    .chars()
+                    .all(|ch| ch.is_ascii_digit() || ch == '.') =>
+        {
+            head
+        }
+        _ => text,
+    }
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+fn khz(hz: u32) -> String {
+    format!("{} kHz", engine::format_number(hz as f64 / 1000.0))
+}
+
+/// Decimal units, matching the MB used by Max file size.
+fn format_size(bytes: u64) -> String {
+    let value = bytes as f64;
+    if value < 1_000.0 {
+        format!("{bytes} B")
+    } else if value < 1_000_000.0 {
+        format!("{:.0} KB", value / 1_000.0)
+    } else if value < 1_000_000_000.0 {
+        format!("{:.1} MB", value / 1_000_000.0)
+    } else {
+        format!("{:.2} GB", value / 1_000_000_000.0)
     }
 }
 
@@ -1137,18 +1808,6 @@ fn display_dir(path: &Path) -> String {
     path.display().to_string()
 }
 
-fn max_size_row(ui: &mut egui::Ui, value: &mut String) {
-    ui.horizontal(|ui| {
-        ui.label("Max File Size:");
-        ui.add(
-            egui::TextEdit::singleline(value)
-                .desired_width(110.0)
-                .hint_text("no limit"),
-        );
-        ui.label("MB");
-    });
-}
-
 fn max_size_text(options: &Options) -> String {
     let Some(value) = options.max_size else {
         return String::new();
@@ -1160,29 +1819,26 @@ fn max_size_text(options: &Options) -> String {
     }
 }
 
+/// Parses "20", "20 MB", "1.5 GB", "500 MiB" or "1 GiB" into decimal MB.
+/// Returns `None` for anything else so typos are flagged instead of ignored.
 fn parse_max_size(text: &str) -> Option<f64> {
     let text = text.trim();
     if text.is_empty() {
         return None;
     }
-    let lower = text.to_ascii_lowercase();
-    let multiplier = if lower.contains("gib") {
-        1024.0_f64.powi(3)
-    } else if lower.contains("mib") {
-        1024.0_f64.powi(2)
-    } else if lower.contains("gb") {
-        1000.0_f64.powi(3)
-    } else if lower.contains("mb") {
-        1000.0_f64.powi(2)
-    } else {
-        1000.0_f64.powi(2)
+    let split = text
+        .find(|ch: char| !(ch.is_ascii_digit() || ch == '.' || ch == ','))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let value: f64 = number.replace(',', ".").parse().ok()?;
+    let multiplier = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "m" | "mb" => 1000.0_f64.powi(2),
+        "g" | "gb" => 1000.0_f64.powi(3),
+        "mib" => 1024.0_f64.powi(2),
+        "gib" => 1024.0_f64.powi(3),
+        _ => return None,
     };
-    let digits: String = text
-        .chars()
-        .filter(|ch| ch.is_ascii_digit() || *ch == '.' || *ch == ',')
-        .collect();
-    let value: f64 = digits.replace(',', ".").parse().ok()?;
-    if value <= 0.0 {
+    if !value.is_finite() || value <= 0.0 {
         return None;
     }
     Some(value * multiplier / 1_000_000.0)
@@ -1192,8 +1848,8 @@ pub fn run_gui(paths: Vec<PathBuf>) -> eframe::Result<()> {
     let icon =
         eframe::icon_data::from_png_bytes(include_bytes!("../assets/fileconverter-256.png")).ok();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([700.0, 780.0])
-        .with_min_inner_size([540.0, 560.0])
+        .with_inner_size([720.0, 800.0])
+        .with_min_inner_size([600.0, 600.0])
         .with_title("File Converter")
         .with_app_id("fileconverter");
     if let Some(icon) = icon {
@@ -1220,9 +1876,18 @@ mod tests {
         assert_eq!(parse_max_size("20"), Some(20.0));
         assert_eq!(parse_max_size("500 MB"), Some(500.0));
         assert_eq!(parse_max_size("1.5 GB"), Some(1500.0));
+        assert_eq!(parse_max_size("2,5"), Some(2.5));
         assert!((parse_max_size("1024 MiB").unwrap() - 1073.741824).abs() < 1e-6);
         assert_eq!(parse_max_size(""), None);
         assert_eq!(parse_max_size("0"), None);
+    }
+
+    #[test]
+    fn rejects_unknown_units_and_garbage() {
+        assert_eq!(parse_max_size("20 kb"), None);
+        assert_eq!(parse_max_size("abc"), None);
+        assert_eq!(parse_max_size("1.2.3"), None);
+        assert_eq!(parse_max_size("-5"), None);
     }
 
     #[test]
@@ -1232,5 +1897,16 @@ mod tests {
             ..Options::default()
         };
         assert_eq!(max_size_text(&options), "2 GB");
+        assert_eq!(parse_max_size(&max_size_text(&options)), Some(2000.0));
+    }
+
+    #[test]
+    fn mediainfo_text_is_parsed_into_sections() {
+        let text = "General\nFormat      : Wave\nFile size   : 345 KiB\n\nAudio\nCodec : PCM";
+        let lines = parse_info(text).unwrap();
+        assert!(matches!(lines[0], InfoLine::Section("General")));
+        assert!(matches!(lines[1], InfoLine::Field("Format", "Wave")));
+        assert!(matches!(lines[4], InfoLine::Field("Codec", "PCM")));
+        assert!(parse_info("song.wav  (345 KB)\nRIFF data: WAVE").is_none());
     }
 }

@@ -90,8 +90,11 @@ fn percent_decode(text: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = &text[index + 1..index + 3];
-            if let Ok(value) = u8::from_str_radix(hex, 16) {
+            // Work on bytes: slicing the str could split a UTF-8 character.
+            let value = std::str::from_utf8(&bytes[index + 1..index + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            if let Some(value) = value {
                 output.push(value);
                 index += 3;
                 continue;
@@ -104,12 +107,15 @@ fn percent_decode(text: &str) -> String {
 }
 
 /// Accept plain paths as well as the file:// URLs passed by KDE/Dolphin.
+/// Paths are made absolute so a name like `-x.wav` or `a:b.mp3` is never
+/// read as an option or protocol by ffmpeg, magick or gs.
 fn resolve(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("file://") {
+    let path = if let Some(rest) = path.strip_prefix("file://") {
         PathBuf::from(percent_decode(rest))
     } else {
         PathBuf::from(path)
-    }
+    };
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 fn print_matrix() {
@@ -173,7 +179,10 @@ fn build_jobs(files: &[PathBuf], target: &str, cli: &Cli) -> (Vec<Job>, Vec<(Pat
             target: target.to_string(),
             category: category.to_string(),
             options,
-            outdir: cli.outdir.clone(),
+            outdir: cli
+                .outdir
+                .clone()
+                .map(|dir| std::path::absolute(&dir).unwrap_or(dir)),
         });
     }
     (jobs, skipped)
@@ -269,13 +278,16 @@ fn run_headless(cli: &Cli) -> i32 {
         }
     }
 
-    let expected = files.len();
-    if ok_count == expected {
-        0
-    } else if ok_count == 0 {
+    let failed = results.iter().any(|result| {
+        matches!(
+            result.status,
+            engine::Status::Error | engine::Status::Cancelled
+        )
+    });
+    // Scripts need a non-zero exit when any file failed, not only when all did.
+    if ok_count == 0 || failed {
         1
     } else {
-        // Everything not converted was cleanly skipped/unsupported.
         0
     }
 }

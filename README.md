@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="screenshots/File-Converter.png?v=3" alt="File Converter main window">
+  <img src="screenshots/File-Converter.png?v=4" alt="File Converter main window">
 </p>
 
 ---
@@ -25,7 +25,8 @@
 
 - **Audio, video, image, and document conversion** in one app.
 - **Native desktop GUI** built with `eframe`/`egui`, including drag and drop,
-  file list, media information, progress, and cancellation.
+  file list, media information, progress, cancellation, and keyboard
+  shortcuts (Ctrl+O to add files, Ctrl+Enter to convert, Delete to remove).
 - **Command-line interface** for scripts and headless conversions.
 - **Batch processing** with configurable parallelism.
 - **Output folder control** for choosing a destination for every conversion,
@@ -186,7 +187,7 @@ Use `fileconverter --help` for the complete list.
 
 ## Automatic quality
 
-The default audio setting is **Auto (match source)**. For each file, the app:
+The default audio setting is **Match source**. For each file, the app:
 
 1. Reads the source audio stream bitrate with `ffprobe`.
 2. Derives the bitrate for PCM/WAV sources from
@@ -207,7 +208,8 @@ bitrates.
 
 ## Maximum file size
 
-`--max-size` and the GUI's **Max File Size** field use decimal megabytes:
+`--max-size` and the GUI's **Max file size** field use decimal megabytes
+(`GB`, `MiB` and `GiB` are also accepted):
 `20` means 20,000,000 bytes.
 
 The limit is enforced after encoding. If the first attempt is too large, the
@@ -270,6 +272,7 @@ src/
   main.rs       Application entry point
   cli.rs        Command-line interface and headless conversion
   gui.rs        egui/eframe desktop interface
+  theme.rs      GUI fonts, colors and spacing for light and dark mode
   engine.rs     Conversion engine, quality matching, size enforcement
   matrix.rs     Input detection and conversion matrix
   presets.rs    Preset loading, migration, and saving

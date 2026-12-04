@@ -291,22 +291,99 @@ pub struct ConversionResult {
     pub message: String,
 }
 
+/// Output names handed out to running jobs. Encoders only create the file at
+/// the end, so without this two parallel jobs (a.mp4 and a.mkv to webm) would
+/// both pick a.webm and one would overwrite the other.
+static CLAIMED_OUTPUTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// Names claimed by the job running on this worker thread.
+    static JOB_CLAIMS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn unique_path(base: &Path) -> PathBuf {
-    if !base.exists() {
-        return base.to_path_buf();
-    }
+    let mut claimed = CLAIMED_OUTPUTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let free =
+        |candidate: &Path| !candidate.exists() && !claimed.iter().any(|path| path == candidate);
     let stem = base.file_stem().unwrap_or_default().to_string_lossy();
     let suffix = base
         .extension()
         .map(|ext| format!(".{}", ext.to_string_lossy()))
         .unwrap_or_default();
-    for index in 1..10_000 {
-        let candidate = base.with_file_name(format!("{stem}.{index}{suffix}"));
-        if !candidate.exists() {
-            return candidate;
+    let chosen = std::iter::once(base.to_path_buf())
+        .chain((1..10_000).map(|index| base.with_file_name(format!("{stem}.{index}{suffix}"))))
+        .find(|candidate| free(candidate))
+        .unwrap_or_else(|| base.to_path_buf());
+    claimed.push(chosen.clone());
+    JOB_CLAIMS.with(|claims| claims.borrow_mut().push(chosen.clone()));
+    chosen
+}
+
+/// Releases this thread's claims. On failure the claimed files are removed:
+/// they did not exist when claimed, so anything there is a partial output.
+fn release_claims(failed: bool) {
+    let mine = JOB_CLAIMS.with(|claims| std::mem::take(&mut *claims.borrow_mut()));
+    if failed {
+        for path in &mine {
+            let _ = fs::remove_file(path);
         }
     }
-    base.to_path_buf()
+    let mut claimed = CLAIMED_OUTPUTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    claimed.retain(|path| !mine.contains(path));
+}
+
+/// Child processes and everything they started. `soffice` is a wrapper
+/// script whose real worker is a grandchild, so killing the child alone
+/// leaves LibreOffice running and holding the output pipes open.
+fn descendants(root: u32) -> Vec<u32> {
+    let mut parents = Vec::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            // The command name is in parentheses and may contain spaces.
+            let ppid = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+                .and_then(|value| value.parse::<u32>().ok());
+            if let Some(ppid) = ppid {
+                parents.push((pid, ppid));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    let mut queue = vec![root];
+    while let Some(parent) = queue.pop() {
+        for (pid, ppid) in &parents {
+            if *ppid == parent && !found.contains(pid) {
+                found.push(*pid);
+                queue.push(*pid);
+            }
+        }
+    }
+    found
+}
+
+fn kill_tree(child: &mut std::process::Child) {
+    let pids = descendants(child.id());
+    if !pids.is_empty() {
+        let _ = Command::new("kill")
+            .arg("-KILL")
+            .args(pids.iter().map(u32::to_string))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn run_process(
@@ -363,15 +440,13 @@ fn run_process(
             }
             if cancel.load(Ordering::SeqCst) {
                 cancelled = true;
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_tree(&mut child);
                 break;
             }
             if let Some(limit) = timeout {
                 if started.elapsed() > limit {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_tree(&mut child);
                     break;
                 }
             }
@@ -531,6 +606,7 @@ pub fn quality_note(job: &Job) -> String {
                 )
             }
         }
+        "image" if job.target == "pdf" => String::new(),
         "image" => format!(" [{} quality]", effective_quality(&job.source, options)),
         _ => String::new(),
     }
@@ -602,8 +678,14 @@ fn cover_capable(target: &str) -> bool {
     matches!(target, "mp3" | "m4a" | "flac")
 }
 
+/// MPEG-4 part 2 `-q:v`: 2 is best, larger is worse (same direction as CRF).
 fn quality_from_crf(crf: u32) -> u32 {
     ((crf as f64 / 51.0 * 8.0).round() as u32 + 2).clamp(2, 10)
+}
+
+/// libtheora `-q:v`: 0 to 10 where 10 is best, the opposite of CRF.
+fn theora_quality(crf: u32) -> u32 {
+    (10.0 - crf.min(51) as f64 / 51.0 * 10.0).round() as u32
 }
 
 fn parse_timestamp_ms(raw: &str) -> Option<f64> {
@@ -1028,6 +1110,12 @@ fn build_video_cmd(
         return Ok(cmd);
     }
 
+    if target != "mkv" {
+        // ffmpeg would otherwise try to re-encode bitmap subtitles (Blu-ray
+        // PGS, DVD) into a text format and abort the whole conversion.
+        cmd.push("-sn".into());
+    }
+
     match target {
         "mp4" => {
             cmd.extend(["-c:v".into(), "libx264".into()]);
@@ -1079,7 +1167,7 @@ fn build_video_cmd(
             if vbitrate.is_some() {
                 cmd.extend(rate_arg);
             } else {
-                cmd.extend(["-q:v".into(), quality_from_crf(crf).to_string()]);
+                cmd.extend(["-q:v".into(), theora_quality(crf).to_string()]);
             }
         }
         "avi" => {
@@ -1184,6 +1272,10 @@ fn convert_audio(
     progress: &ProgressFn,
     cancel: &Arc<AtomicBool>,
 ) -> ConvResult<PathBuf> {
+    let (_, has_audio) = probe::probe_streams(&job.source);
+    if has_audio == Some(false) {
+        return Err(ConvError::Message("the file has no audio track".into()));
+    }
     let output = job.output_path();
     convert_audio_to(job, &output, &job.options, progress, cancel)?;
     Ok(output)
@@ -1278,17 +1370,63 @@ fn build_magick_cmd(
     source: &Path,
     output: &Path,
     options: &Options,
-    first_frame: bool,
+    frame: Option<usize>,
 ) -> Vec<String> {
-    let source_arg = if first_frame {
-        format!("{}[0]", source.to_string_lossy())
-    } else {
-        source.to_string_lossy().into()
+    let source_arg = match frame {
+        Some(index) => format!("{}[{index}]", source.to_string_lossy()),
+        None => source.to_string_lossy().into(),
     };
     let mut cmd = vec!["magick".to_string(), source_arg];
     cmd.extend(image_settings(options));
+    let ico = output
+        .extension()
+        .map(|ext| ext.eq_ignore_ascii_case("ico"))
+        .unwrap_or(false);
+    if ico {
+        // The ICO format cannot hold images larger than 256x256.
+        cmd.extend(["-resize".into(), "256x256>".into()]);
+    }
     cmd.push(output.to_string_lossy().into());
     cmd
+}
+
+/// Which frame of a raster source to convert. Multi-image files (ICO with
+/// several sizes, multi-page TIFF, animated GIF) would otherwise be written
+/// as out-0.png, out-1.png... and the expected output would not exist. For
+/// icons the largest size is the useful one.
+fn raster_frame(source: &Path) -> usize {
+    let Some(magick) = which("magick") else {
+        return 0;
+    };
+    let Ok(output) = Command::new(magick)
+        .args(["identify", "-format", "%w %h\n"])
+        .arg(source)
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return 0;
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let mut parts = line.split_whitespace();
+            let width: u64 = parts.next()?.parse().ok()?;
+            let height: u64 = parts.next()?.parse().ok()?;
+            Some((index, width * height))
+        })
+        .max_by_key(|(index, area)| (*area, std::cmp::Reverse(*index)))
+        .map(|(index, _)| index)
+        .unwrap_or(0)
+}
+
+fn source_frame(source: &Path) -> usize {
+    let ext = matrix::extension_of(source).unwrap_or_default();
+    if ext == "pdf" || matrix::OFFICE_EXTS.contains(&ext.as_str()) {
+        0
+    } else {
+        raster_frame(source)
+    }
 }
 
 fn move_file(from: &Path, to: &Path) -> ConvResult<()> {
@@ -1305,15 +1443,18 @@ fn magick_fit(
     output: &Path,
     options: &Options,
     cancel: &Arc<AtomicBool>,
-    first_frame: bool,
+    frame: Option<usize>,
 ) -> ConvResult<()> {
     let Some(limit) = size_limit_bytes(options) else {
-        run_process(
-            &build_magick_cmd(source, output, options, first_frame),
+        if let Err(error) = run_process(
+            &build_magick_cmd(source, output, options, frame),
             None,
             cancel,
             None,
-        )?;
+        ) {
+            let _ = fs::remove_file(output);
+            return Err(error);
+        }
         return Ok(());
     };
 
@@ -1343,7 +1484,7 @@ fn magick_fit(
             trial.quality = Some(quality.clamp(1, 100));
         }
         run_process(
-            &build_magick_cmd(source, &candidate, &trial, first_frame),
+            &build_magick_cmd(source, &candidate, &trial, frame),
             None,
             cancel,
             None,
@@ -1414,7 +1555,8 @@ fn convert_raster_image(
     cancel: &Arc<AtomicBool>,
 ) -> ConvResult<PathBuf> {
     let output = job.output_path();
-    magick_fit(&job.source, &output, &job.options, cancel, false)?;
+    let frame = raster_frame(&job.source);
+    magick_fit(&job.source, &output, &job.options, cancel, Some(frame))?;
     Ok(output)
 }
 
@@ -1424,7 +1566,7 @@ fn convert_pdf_to_image(
     cancel: &Arc<AtomicBool>,
 ) -> ConvResult<PathBuf> {
     let output = job.output_path();
-    magick_fit(&job.source, &output, &job.options, cancel, true)?;
+    magick_fit(&job.source, &output, &job.options, cancel, Some(0))?;
     Ok(output)
 }
 
@@ -1582,7 +1724,7 @@ fn convert_office_to_image(
         .tempdir()
         .map_err(|error| ConvError::Message(error.to_string()))?;
     let pdf = office_to_pdf(&job.source, temp.path(), cancel)?;
-    magick_fit(&pdf, &output, &job.options, cancel, true)?;
+    magick_fit(&pdf, &output, &job.options, cancel, Some(0))?;
     Ok(output)
 }
 
@@ -1623,7 +1765,8 @@ fn convert_to_pdf(
             // assembles the initial PDF.
             let mut magick_options = job.options.clone();
             magick_options.max_size = None;
-            magick_fit(&job.source, &output, &magick_options, cancel, false)?;
+            let _ = fs::remove_file(&output);
+            magick_fit(&job.source, &output, &magick_options, cancel, None)?;
         }
     }
     if let Some(limit) = limit {
@@ -1631,6 +1774,17 @@ fn convert_to_pdf(
             let _ = fs::remove_file(&output);
             return Err(error);
         }
+    }
+    Ok(output)
+}
+
+/// PDF in, PDF out: keep every page and only recompress when a size limit is
+/// set. Sending it through ImageMagick would rasterise page 1 and drop the rest.
+fn convert_pdf_to_pdf(job: &Job, cancel: &Arc<AtomicBool>) -> ConvResult<PathBuf> {
+    let output = job.output_path();
+    fs::copy(&job.source, &output)?;
+    if let Some(limit) = size_limit_bytes(&job.options) {
+        shrink_pdf(&output, limit, cancel)?;
     }
     Ok(output)
 }
@@ -1727,9 +1881,8 @@ fn enforce_size_limit(
             } else {
                 let mut retry = job.options.clone();
                 retry.max_size = Some(((limit / 1_000_000.0) * 0.85).max(0.000_001));
-                let ext = matrix::extension_of(&job.source).unwrap_or_default();
-                let first_frame = ext == "pdf" || matrix::OFFICE_EXTS.contains(&ext.as_str());
-                magick_fit(&job.source, output, &retry, cancel, first_frame)?;
+                let frame = source_frame(&job.source);
+                magick_fit(&job.source, output, &retry, cancel, Some(frame))?;
             }
             size = output_size(output)?;
         }
@@ -1797,6 +1950,8 @@ pub fn convert_job(job: &Job, progress: &ProgressFn, cancel: &Arc<AtomicBool>) -
             "Image" => {
                 if matrix::OFFICE_EXTS.contains(&ext.as_str()) {
                     convert_office_to_image(job, progress, cancel)?
+                } else if ext == "pdf" && job.target == "pdf" {
+                    convert_pdf_to_pdf(job, cancel)?
                 } else if ext == "pdf" {
                     convert_pdf_to_image(job, progress, cancel)?
                 } else if job.target == "pdf" {
@@ -1838,6 +1993,8 @@ pub fn convert_job(job: &Job, progress: &ProgressFn, cancel: &Arc<AtomicBool>) -
         );
         Ok(output)
     });
+
+    release_claims(result.is_err());
 
     match result {
         Ok(output) if output.as_os_str().is_empty() => ConversionResult {
@@ -1882,6 +2039,9 @@ pub fn run_batch(
     let results: Arc<Mutex<Vec<Option<ConversionResult>>>> =
         Arc::new(Mutex::new((0..total).map(|_| None).collect()));
     let completed = Arc::new(AtomicUsize::new(0));
+    // Each worker reports its own job; the bar shows the average so it never
+    // jumps back and forth between parallel jobs or hits 100% early.
+    let job_progress = Arc::new(Mutex::new(vec![0.0_f64; total]));
 
     thread::scope(|scope| {
         for _ in 0..max_workers.max(1) {
@@ -1890,23 +2050,33 @@ pub fn run_batch(
             let completed = Arc::clone(&completed);
             let cancel = Arc::clone(&cancel);
             let progress = Arc::clone(&progress);
+            let job_progress = Arc::clone(&job_progress);
             scope.spawn(move || loop {
                 let next = queue.lock().unwrap().pop_front();
                 let Some((index, job)) = next else {
                     break;
                 };
+                let overall = {
+                    let job_progress = Arc::clone(&job_progress);
+                    Arc::new(move |pct: f64| {
+                        let mut all = job_progress
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        all[index] = all[index].max(pct.clamp(0.0, 100.0));
+                        all.iter().sum::<f64>() / total as f64
+                    })
+                };
                 let callback = {
                     let progress = Arc::clone(&progress);
+                    let overall = Arc::clone(&overall);
                     move |pct: f64, message: String| {
-                        let overall =
-                            (index as f64 + pct.clamp(0.0, 100.0) / 100.0) / total as f64 * 100.0;
-                        progress(overall, format!("[{}/{}] {message}", index + 1, total));
+                        progress(overall(pct), format!("[{}/{}] {message}", index + 1, total));
                     }
                 };
                 let result = convert_job(&job, &callback, &cancel);
                 results.lock().unwrap()[index] = Some(result);
                 let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
-                progress(100.0, format!("finished {done}/{total}"));
+                progress(overall(100.0), format!("finished {done}/{total}"));
             });
         }
     });
@@ -1920,6 +2090,56 @@ pub fn run_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_kills_grandchildren_holding_the_pipes() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        // Like soffice: a wrapper whose child keeps stdout open.
+        let args: Vec<String> = ["sh", "-c", "sleep 30 & wait"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        let result = run_process(&args, None, &cancel, None);
+        assert!(matches!(result, Err(ConvError::Cancelled)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn parallel_jobs_get_distinct_output_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("clip.webm");
+        let first = unique_path(&base);
+        let second = unique_path(&base);
+        assert_ne!(first, second);
+        release_claims(false);
+        assert_eq!(unique_path(&base), base);
+        release_claims(false);
+    }
+
+    #[test]
+    fn theora_quality_runs_opposite_to_crf() {
+        assert_eq!(theora_quality(0), 10);
+        assert_eq!(theora_quality(51), 0);
+        assert!(theora_quality(18) > theora_quality(28));
+    }
+
+    #[test]
+    fn ico_output_is_capped_at_256() {
+        let cmd = build_magick_cmd(
+            Path::new("/tmp/in.png"),
+            Path::new("/tmp/out.ico"),
+            &Options::default(),
+            Some(0),
+        );
+        assert!(cmd.iter().any(|arg| arg == "256x256>"));
+        assert_eq!(cmd[1], "/tmp/in.png[0]");
+    }
 
     #[test]
     fn nearest_bitrate_handles_cd_wav() {
