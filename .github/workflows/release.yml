@@ -156,6 +156,7 @@ jobs:
           Start-Sleep 2
           Get-ChildItem "$env:GITHUB_WORKSPACE\mesa\x64\*.dll" | ForEach-Object { Remove-Item "$app\$($_.Name)" }
           & cmd /c "`"$app\install.cmd`" -Uninstall"
+          Check 'uninstaller exit code' ($LASTEXITCODE -eq 0)
           Check 'uninstall' (-not (Test-Path "$app\fileconverter.exe"))
 
       - name: Upload the window screenshot
