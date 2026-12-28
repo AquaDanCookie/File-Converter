@@ -99,12 +99,12 @@ fn subfolders(root: &Path, prefix: &str) -> Vec<PathBuf> {
     found
 }
 
-/// A command that does not open a console window of its own on Windows.
+/// A command without input, and without a console window of its own on Windows.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     #[cfg(unix)]
-    let command = Command::new(program);
+    let mut command = Command::new(program);
     #[cfg(windows)]
-    let command = {
+    let mut command = {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let program = program.as_ref();
@@ -117,6 +117,8 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
         command.creation_flags(CREATE_NO_WINDOW);
         command
     };
+    // Ghostscript and ffmpeg read the terminal's input and can wait on it.
+    command.stdin(Stdio::null());
     command
 }
 

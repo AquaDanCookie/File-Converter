@@ -101,6 +101,7 @@ jobs:
 
       - name: Start the Windows package
         if: matrix.platform == 'windows'
+        timeout-minutes: 8
         shell: powershell
         env:
           GALLIUM_DRIVER: llvmpipe
