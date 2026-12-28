@@ -16,6 +16,11 @@ ICON_DIR="$SCRIPT_DIR/assets"
 
 echo "== File Converter install =="
 
+# The release download has the finished program next to this script.
+BUILT="$SCRIPT_DIR/fileconverter"
+if [ ! -x "$BUILT" ]; then
+BUILT="$SCRIPT_DIR/target/release/fileconverter"
+
 # ------------------------------------------------------------- Rust toolchain
 export PATH="$HOME/.cargo/bin:$PATH"
 if ! command -v cargo >/dev/null 2>&1; then
@@ -29,13 +34,14 @@ fi
 echo "Building release binary (this can take a minute)…"
 # Pin the target dir so a CARGO_TARGET_DIR set elsewhere can't move the binary.
 cargo build --release --manifest-path "$SCRIPT_DIR/Cargo.toml" --target-dir "$SCRIPT_DIR/target"
+fi
 
 # ------------------------------------------------------------------ launcher
 mkdir -p "$HOME/.local/bin"
 # Remove first: an existing ~/.local/bin/fileconverter may be a symlink to the
 # repository launcher, and `install` would follow it and overwrite the source.
 rm -f "$HOME/.local/bin/fileconverter"
-install -Dm755 "$SCRIPT_DIR/target/release/fileconverter" "$HOME/.local/bin/fileconverter"
+install -Dm755 "$BUILT" "$HOME/.local/bin/fileconverter"
 BIN_PATH="$HOME/.local/bin/fileconverter"
 echo "OK  $BIN_PATH"
 

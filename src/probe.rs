@@ -4,19 +4,11 @@
 //! variants). For audio streams we therefore derive the bitrate from
 //! sample-rate × channels × bit-depth when the field is unavailable.
 
-use std::env;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde_json::Value;
 
-fn which(name: &str) -> Option<PathBuf> {
-    env::var_os("PATH").and_then(|paths| {
-        env::split_paths(&paths)
-            .map(|dir| dir.join(name))
-            .find(|candidate| candidate.is_file())
-    })
-}
+use crate::system::{command, which};
 
 pub fn ffprobe_binary() -> Option<PathBuf> {
     which("ffprobe")
@@ -24,7 +16,7 @@ pub fn ffprobe_binary() -> Option<PathBuf> {
 
 fn probe_json(path: &Path) -> Option<Value> {
     let ffprobe = ffprobe_binary()?;
-    let output = Command::new(ffprobe)
+    let output = command(ffprobe)
         .args([
             "-v",
             "error",
@@ -236,7 +228,7 @@ pub fn image_quality(path: &Path) -> Option<u32> {
         return None;
     }
     let magick = which("magick")?;
-    let output = Command::new(magick)
+    let output = command(magick)
         .args(["identify", "-format", "%Q"])
         .arg(path)
         .output()

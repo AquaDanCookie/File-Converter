@@ -13,7 +13,7 @@ use std::sync::Arc;
 use clap::Parser;
 
 use crate::engine::{self, Job, ProgressFn};
-use crate::{matrix, presets};
+use crate::{matrix, presets, system};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -111,7 +111,7 @@ fn percent_decode(text: &str) -> String {
 /// read as an option or protocol by ffmpeg, magick or gs.
 fn resolve(path: &str) -> PathBuf {
     let path = if let Some(rest) = path.strip_prefix("file://") {
-        PathBuf::from(percent_decode(rest))
+        system::path_from_file_url(&percent_decode(rest))
     } else {
         PathBuf::from(path)
     };
@@ -232,7 +232,7 @@ fn run_headless(cli: &Cli) -> i32 {
     let missing_packages = engine::dependency_report(&jobs);
     if !missing_packages.is_empty() {
         eprintln!("\nMissing dependencies: {}", missing_packages.join(", "));
-        eprintln!("Install them with:\n  {}", engine::PACMAN_HINT);
+        eprintln!("Install them with:\n  {}", system::INSTALL_HINT);
         return 1;
     }
 
@@ -293,7 +293,8 @@ fn run_headless(cli: &Cli) -> i32 {
 }
 
 pub fn main() -> i32 {
-    let cli = Cli::parse();
+    // Windows shells pass `*.wav` on as it is; elsewhere this changes nothing.
+    let cli = Cli::parse_from(wild::args_os());
 
     if cli.list_formats {
         print_matrix();
@@ -331,11 +332,19 @@ mod tests {
 
     #[test]
     fn resolves_percent_encoded_file_urls() {
-        assert_eq!(
-            resolve("file:///tmp/My%20File.wav"),
-            PathBuf::from("/tmp/My File.wav")
-        );
-        assert_eq!(resolve("/tmp/plain.wav"), PathBuf::from("/tmp/plain.wav"));
+        if cfg!(windows) {
+            assert_eq!(
+                resolve("file:///C:/tmp/My%20File.wav"),
+                PathBuf::from(r"C:\tmp\My File.wav")
+            );
+            assert_eq!(resolve(r"C:\plain.wav"), PathBuf::from(r"C:\plain.wav"));
+        } else {
+            assert_eq!(
+                resolve("file:///tmp/My%20File.wav"),
+                PathBuf::from("/tmp/My File.wav")
+            );
+            assert_eq!(resolve("/tmp/plain.wav"), PathBuf::from("/tmp/plain.wav"));
+        }
     }
 
     #[test]

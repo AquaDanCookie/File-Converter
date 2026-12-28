@@ -7,13 +7,14 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::presets::Options;
+use crate::system::{command, kill_tree, path_to_file_uri, same_path, which};
 use crate::{matrix, probe};
 
 #[derive(Debug)]
@@ -78,15 +79,6 @@ const DEPENDENCIES: &[(&str, &[&str])] = &[
     ("libreoffice", &["soffice", "libreoffice"]),
     ("img2pdf", &["img2pdf"]),
 ];
-
-pub const PACMAN_HINT: &str = "sudo pacman -S --needed ffmpeg imagemagick libreoffice img2pdf";
-
-fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
-}
 
 fn binary(name: &str) -> Option<PathBuf> {
     if name == "soffice" {
@@ -176,7 +168,7 @@ fn generic_info(path: &Path) -> String {
         );
     }
     if let Some(file) = which("file") {
-        if let Ok(output) = Command::new(file).arg("-b").arg(path).output() {
+        if let Ok(output) = command(file).arg("-b").arg(path).output() {
             let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if !text.is_empty() {
                 lines.push(text);
@@ -199,7 +191,7 @@ pub fn media_info_text(path: &Path) -> String {
     }
 
     if let Some(mediainfo) = which("mediainfo") {
-        if let Ok(output) = Command::new(mediainfo)
+        if let Ok(output) = command(mediainfo)
             .args(["--Output=Text"])
             .arg(path)
             .output()
@@ -216,11 +208,7 @@ pub fn media_info_text(path: &Path) -> String {
     let category = matrix::detect_category(path).unwrap_or("");
     if matches!(category, "Audio" | "Video") {
         if let Some(ffprobe) = which("ffprobe") {
-            if let Ok(output) = Command::new(ffprobe)
-                .args(["-hide_banner"])
-                .arg(path)
-                .output()
-            {
+            if let Ok(output) = command(ffprobe).args(["-hide_banner"]).arg(path).output() {
                 if output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -233,7 +221,7 @@ pub fn media_info_text(path: &Path) -> String {
         }
     } else if category == "Image" {
         if let Some(magick) = which("magick") {
-            if let Ok(output) = Command::new(magick)
+            if let Ok(output) = command(magick)
                 .args(["identify", "-verbose"])
                 .arg(path)
                 .output()
@@ -305,8 +293,9 @@ fn unique_path(base: &Path) -> PathBuf {
     let mut claimed = CLAIMED_OUTPUTS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let free =
-        |candidate: &Path| !candidate.exists() && !claimed.iter().any(|path| path == candidate);
+    let free = |candidate: &Path| {
+        !candidate.exists() && !claimed.iter().any(|path| same_path(path, candidate))
+    };
     let stem = base.file_stem().unwrap_or_default().to_string_lossy();
     let suffix = base
         .extension()
@@ -336,68 +325,18 @@ fn release_claims(failed: bool) {
     claimed.retain(|path| !mine.contains(path));
 }
 
-/// Child processes and everything they started. `soffice` is a wrapper
-/// script whose real worker is a grandchild, so killing the child alone
-/// leaves LibreOffice running and holding the output pipes open.
-fn descendants(root: u32) -> Vec<u32> {
-    let mut parents = Vec::new();
-    if let Ok(entries) = fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            // The command name is in parentheses and may contain spaces.
-            let ppid = stat
-                .rsplit_once(')')
-                .and_then(|(_, rest)| rest.split_whitespace().nth(1))
-                .and_then(|value| value.parse::<u32>().ok());
-            if let Some(ppid) = ppid {
-                parents.push((pid, ppid));
-            }
-        }
-    }
-    let mut found = Vec::new();
-    let mut queue = vec![root];
-    while let Some(parent) = queue.pop() {
-        for (pid, ppid) in &parents {
-            if *ppid == parent && !found.contains(pid) {
-                found.push(*pid);
-                queue.push(*pid);
-            }
-        }
-    }
-    found
-}
-
-fn kill_tree(child: &mut std::process::Child) {
-    let pids = descendants(child.id());
-    if !pids.is_empty() {
-        let _ = Command::new("kill")
-            .arg("-KILL")
-            .args(pids.iter().map(u32::to_string))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 fn run_process(
     args: &[String],
     progress: Option<&(dyn Fn(String) + Send + Sync)>,
     cancel: &Arc<AtomicBool>,
     timeout: Option<Duration>,
 ) -> ConvResult<String> {
-    let mut command = Command::new(&args[0]);
-    command
+    let mut process = command(&args[0]);
+    process
         .args(&args[1..])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command
+    let mut child = process
         .spawn()
         .map_err(|error| ConvError::Message(format!("missing tool: {} ({error})", args[0])))?;
 
@@ -1398,7 +1337,7 @@ fn raster_frame(source: &Path) -> usize {
     let Some(magick) = which("magick") else {
         return 0;
     };
-    let Ok(output) = Command::new(magick)
+    let Ok(output) = command(magick)
         .args(["identify", "-format", "%w %h\n"])
         .arg(source)
         .stderr(Stdio::null())
@@ -1573,21 +1512,6 @@ fn convert_pdf_to_image(
 // -------------------------------------------------------------------------
 // Document helpers (LibreOffice)
 // -------------------------------------------------------------------------
-
-fn path_to_file_uri(path: &Path) -> String {
-    let mut uri = String::from("file://");
-    for ch in path.to_string_lossy().chars() {
-        if ch.is_ascii_alphanumeric() || "/-._~".contains(ch) {
-            uri.push(ch);
-        } else {
-            let mut buffer = [0u8; 4];
-            for byte in ch.encode_utf8(&mut buffer).as_bytes() {
-                uri.push_str(&format!("%{byte:02X}"));
-            }
-        }
-    }
-    uri
-}
 
 fn office_to_pdf(source: &Path, dest_dir: &Path, cancel: &Arc<AtomicBool>) -> ConvResult<PathBuf> {
     let profile = tempfile::Builder::new()
@@ -2101,10 +2025,12 @@ mod tests {
         });
         let started = Instant::now();
         // Like soffice: a wrapper whose child keeps stdout open.
-        let args: Vec<String> = ["sh", "-c", "sleep 30 & wait"]
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect();
+        let wrapper = if cfg!(windows) {
+            ["cmd", "/C", "ping -n 30 127.0.0.1"]
+        } else {
+            ["sh", "-c", "sleep 30 & wait"]
+        };
+        let args: Vec<String> = wrapper.iter().map(|arg| arg.to_string()).collect();
         let result = run_process(&args, None, &cancel, None);
         assert!(matches!(result, Err(ConvError::Cancelled)));
         assert!(started.elapsed() < Duration::from_secs(5));

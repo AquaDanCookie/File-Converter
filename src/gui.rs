@@ -16,7 +16,7 @@ use eframe::egui::{
 use crate::engine::{self, ConversionResult, Job, ProgressFn, Status};
 use crate::presets::{Options, PresetStore};
 use crate::theme::{self, Palette};
-use crate::{matrix, probe};
+use crate::{matrix, probe, system};
 
 #[derive(Clone)]
 struct FileEntry {
@@ -605,7 +605,7 @@ impl ConverterApp {
                         .map(|package| format!("  - {package}"))
                         .collect::<Vec<_>>()
                         .join("\n"),
-                    engine::PACMAN_HINT
+                    system::INSTALL_HINT
                 ),
                 level: rfd::MessageLevel::Warning,
             });
@@ -751,7 +751,7 @@ impl ConverterApp {
     }
 
     fn open_folder(&mut self, folder: PathBuf) {
-        match std::process::Command::new("xdg-open").arg(&folder).spawn() {
+        match system::open_folder(&folder) {
             Ok(mut child) => {
                 thread::spawn(move || {
                     let _ = child.wait();
@@ -1802,7 +1802,8 @@ fn display_dir(path: &Path) -> String {
             if rest.as_os_str().is_empty() {
                 return "~".into();
             }
-            return format!("~/{}", rest.display());
+            let separator = std::path::MAIN_SEPARATOR;
+            return format!("~{separator}{}", rest.display());
         }
     }
     path.display().to_string()

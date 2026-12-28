@@ -3,8 +3,7 @@
 //! The palette comes from the app icon: charcoal surfaces, signal yellow for
 //! the one primary action and the progress bar, red for errors.
 
-use std::path::Path;
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{
@@ -203,7 +202,7 @@ pub fn primary_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
     .min_size(egui::vec2(132.0, 30.0))
 }
 
-/// Use the desktop's UI font (Noto Sans on Plasma) so the window matches the
+/// Use the desktop's UI font (Noto Sans on Plasma, Segoe UI on Windows) so the window matches the
 /// rest of the system; egui's bundled Ubuntu Light stays as the fallback.
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -237,8 +236,20 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn system_font(pattern: &str) -> Option<FontData> {
-    let output = Command::new("fc-match")
+#[cfg(windows)]
+fn font_file(pattern: &str) -> Option<(PathBuf, u32)> {
+    let name = if pattern.contains("bold") {
+        "segoeuib.ttf"
+    } else {
+        "segoeui.ttf"
+    };
+    let windows = std::env::var_os("SystemRoot")?;
+    Some((PathBuf::from(windows).join("Fonts").join(name), 0))
+}
+
+#[cfg(unix)]
+fn font_file(pattern: &str) -> Option<(PathBuf, u32)> {
+    let output = crate::system::command("fc-match")
         .args(["-f", "%{file}\n%{index}", pattern])
         .output()
         .ok()?;
@@ -247,11 +258,16 @@ fn system_font(pattern: &str) -> Option<FontData> {
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let mut lines = text.lines();
-    let path = Path::new(lines.next()?.trim());
+    let path = PathBuf::from(lines.next()?.trim());
     let index = lines
         .next()
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(0);
+    Some((path, index))
+}
+
+fn system_font(pattern: &str) -> Option<FontData> {
+    let (path, index) = font_file(pattern)?;
     let bytes = std::fs::read(path).ok()?;
     // epaint panics on data it cannot parse, so only hand it TrueType,
     // OpenType or collection files.

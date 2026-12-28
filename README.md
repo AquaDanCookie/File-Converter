@@ -5,13 +5,13 @@
 <h1 align="center">File Converter</h1>
 
 <p align="center">
-  A native Rust file converter for Linux with a GUI, a CLI, batch conversion,
-  automatic quality matching, and strict output-size limits.
+  A native Rust file converter for Linux and Windows with a GUI, a CLI, batch
+  conversion, automatic quality matching, and strict output-size limits.
 </p>
 
 <p align="center">
   <img alt="Rust" src="https://emblem.xdan.cc/badge.svg?label=rust&amp;message=2021&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%23FDD017&amp;icon=rust">
-  <img alt="Platform" src="https://emblem.xdan.cc/badge.svg?label=platform&amp;message=Linux&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%23FDD017&amp;icon=linux">
+  <img alt="Platform: Linux and Windows" src="https://emblem.xdan.cc/badge.svg?label=platform&amp;message=Linux%20%7C%20Windows&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%23FDD017&amp;icon=linux">
   <img alt="License" src="https://emblem.xdan.cc/badge.svg?label=license&amp;message=MIT&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%23FDD017&amp;icon=material-symbols:license">
 </p>
 
@@ -40,9 +40,9 @@
   - Bitrate, sample rate, image quality, or image scale are reduced as needed.
   - If the target cannot be reached, the conversion fails instead of leaving an
     oversized file.
-- **Presets and defaults** stored in `~/.config/file-converter/presets.json`.
+- **Presets and defaults** in one JSON file you can edit.
 - **KDE/Dolphin integration** with a “Convert with File Converter…” context
-  menu entry.
+  menu entry. On Windows, the installer adds it to **Send to**.
 - **Application icon** integrated into the window, taskbar, and app menu.
 - Metadata, chapters, and cover art are preserved where the target format
   supports them.
@@ -87,31 +87,45 @@ On Arch Linux:
 sudo pacman -S --needed ffmpeg imagemagick libreoffice img2pdf ghostscript
 ```
 
+On Windows 10 and 11, install the ones you need with `winget`:
+
+```powershell
+winget install Gyan.FFmpeg
+winget install ImageMagick.ImageMagick
+winget install TheDocumentFoundation.LibreOffice
+winget install ArtifexSoftware.GhostScript
+```
+
 ### Build requirements
 
 - Current stable Rust toolchain with Cargo.
-- Linux desktop development libraries required by `eframe`/`winit`.
-- `pkg-config`.
+- On Linux, the desktop development libraries required by `eframe`/`winit`, and
+  `pkg-config`.
+- On Windows, the Visual Studio C++ build tools.
 
-Install Rust with [rustup](https://rustup.rs/) if needed:
-
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-```
+Install Rust with [rustup](https://rustup.rs/) if needed.
 
 ## Installation
 
-Clone the repository and run the installer:
+Downloads for both systems are on the
+[Releases](https://github.com/AquaDanCookie/File-Converter/releases/latest)
+page.
+
+### Linux
 
 ```bash
-git clone <repository-url>
-cd <repository-folder>
+tar xzf File-Converter-*-x86_64-linux.tar.gz
+cd File-Converter-*-x86_64-linux
 ./install.sh
 ```
 
+The download needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, or
+later). You can also run `./install.sh` in a clone of this repository, which
+builds the program first.
+
 The installer:
 
-1. Builds the Rust release binary.
+1. Builds the Rust release binary, if you are not using the download.
 2. Installs it as `~/.local/bin/fileconverter`.
 3. Installs the application entry and icon theme files.
 4. Installs the Dolphin service menu.
@@ -120,12 +134,27 @@ The installer:
 
 Make sure `~/.local/bin` is on your `PATH`.
 
+### Windows
+
+1. Download `File-Converter-<version>-x86_64-windows.zip` and choose
+   **Extract All**.
+2. Run `File Converter.exe`, or run `install.cmd` to copy the app to
+   `%LOCALAPPDATA%\Programs\File Converter` and add it to the Start menu and the
+   **Send to** menu. It does not need administrator rights.
+
+The programs are not code-signed, so SmartScreen may warn you the first time:
+choose **More info**, then **Run anyway**. `install.cmd -Uninstall` removes the
+app and keeps your presets.
+
 ### Build without installing
 
 ```bash
 cargo build --release
 ./target/release/fileconverter
 ```
+
+On Windows, `cargo build --release --features windows-gui` also builds
+`fileconverter-gui.exe`, the version without a console window.
 
 ## Usage
 
@@ -139,8 +168,12 @@ fileconverter *.mp4
 
 Without `--to`, the GUI opens with the supplied files. You can also launch
 **File Converter** from the application menu or use the Dolphin context menu.
+On Windows, use the Start menu, or right-click files and choose
+**Send to > File Converter**.
 
 ### CLI
+
+On Windows, use `fileconverter.exe` from the folder you unpacked or installed.
 
 ```bash
 # Video to WebM
@@ -252,7 +285,8 @@ installed `~/.local/bin/fileconverter` binary.
 Presets and category defaults live in:
 
 ```text
-~/.config/file-converter/presets.json
+~/.config/file-converter/presets.json        Linux
+%APPDATA%\file-converter\presets.json        Windows
 ```
 
 The file contains defaults for audio, video, image, and document conversions,
@@ -270,6 +304,7 @@ fileconverter --write-default-presets
 ```text
 src/
   main.rs       Application entry point
+  gui_main.rs   Windows entry point without a console window
   cli.rs        Command-line interface and headless conversion
   gui.rs        egui/eframe desktop interface
   theme.rs      GUI fonts, colors and spacing for light and dark mode
@@ -277,15 +312,17 @@ src/
   matrix.rs     Input detection and conversion matrix
   presets.rs    Preset loading, migration, and saving
   probe.rs      ffprobe-based media inspection
+  system.rs     Differences between Linux and Windows
 assets/         Application icons
+windows/        Installer for Windows
 fileconverter-app.desktop   Application menu entry
 fileconverter.desktop       Dolphin service menu
 install.sh      Build and install into the user account
 uninstall.sh    Remove the installed application
 ```
 
-The application itself is implemented entirely in Rust. `install.sh` and
-`uninstall.sh` are packaging helpers.
+The application itself is implemented entirely in Rust. The install scripts are
+packaging helpers.
 
 ## Development
 
@@ -312,9 +349,15 @@ Remove it:
 
 ## Notes
 
-- The app is developed for Linux and integrates with KDE Plasma/Dolphin.
+- The app is developed on Linux and integrates with KDE Plasma/Dolphin.
   The GUI itself runs on Wayland and X11. It has been tested on Arch Linux
   with KDE Plasma 6 on Wayland.
+- Every Windows build is started on GitHub's Windows runner, where it converts
+  audio, video, image, PDF and Word files and opens its window. It has not been
+  tested on a home PC yet.
+- The Windows version needs a graphics driver with OpenGL 2 or newer. Some
+  virtual machines and remote desktops do not have one; the command line still
+  works there.
 - `img2pdf` is optional; ImageMagick is used as a fallback when it is absent.
 - Ghostscript is optional for general PDF conversion but required for PDF size
   limits.
