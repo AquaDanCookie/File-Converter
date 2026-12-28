@@ -21,6 +21,12 @@
 - The Linux download needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12).
   Earlier downloads needed the newer glibc of Ubuntu 24.04.
 
+### Fixed
+
+- PNG to PDF no longer makes a page many metres wide for images that store no
+  real resolution, such as frames saved from a video. Converting that PDF again
+  could take minutes and fail.
+
 ## [2.1.0] (2026-12-04)
 
 ### Added

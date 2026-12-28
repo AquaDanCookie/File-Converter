@@ -1325,8 +1325,28 @@ fn build_magick_cmd(
         // The ICO format cannot hold images larger than 256x256.
         cmd.extend(["-resize".into(), "256x256>".into()]);
     }
+    let pdf = output
+        .extension()
+        .map(|ext| ext.eq_ignore_ascii_case("pdf"))
+        .unwrap_or(false);
+    if pdf && !has_resolution(source) {
+        cmd.extend(["-units".into(), "PixelsPerInch".into()]);
+        cmd.extend(["-density".into(), "72".into()]);
+    }
     cmd.push(output.to_string_lossy().into());
     cmd
+}
+
+/// PNGs from video frames often store only an aspect ratio. ImageMagick reads
+/// that as 1 dpi and would make a PDF page many metres wide.
+fn has_resolution(source: &Path) -> bool {
+    command("magick")
+        .args(["identify", "-format", "%U\n"])
+        .arg(source)
+        .stderr(Stdio::null())
+        .output()
+        .map(|output| !String::from_utf8_lossy(&output.stdout).starts_with("Undefined"))
+        .unwrap_or(true)
 }
 
 /// Which frame of a raster source to convert. Multi-image files (ICO with
