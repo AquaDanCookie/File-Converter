@@ -236,6 +236,13 @@ fn run_headless(cli: &Cli) -> i32 {
         return 1;
     }
 
+    if let Some(dir) = &cli.outdir {
+        if let Err(error) = std::fs::create_dir_all(dir) {
+            eprintln!("error: could not create {}: {error}", dir.display());
+            return 1;
+        }
+    }
+
     let cancel = Arc::new(AtomicBool::new(false));
     let progress: Arc<ProgressFn> = Arc::new(|pct, message| {
         println!("  [{pct:5.1}%] {message}");

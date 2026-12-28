@@ -26,6 +26,8 @@
 - PNG to PDF no longer makes a page many metres wide for images that store no
   real resolution, such as frames saved from a video. Converting that PDF again
   could take minutes and fail.
+- `--outdir` creates the folder if it does not exist yet. Before, every
+  conversion into a new folder failed.
 
 ## [2.1.0] (2026-12-04)
 
