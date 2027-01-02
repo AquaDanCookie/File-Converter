@@ -31,6 +31,9 @@ struct AutoHints {
     audio_kbps: Option<u32>,
     video_crf: Option<u32>,
     image_quality: Option<u32>,
+    video_shape: Option<probe::VideoShape>,
+    video_has_audio: Option<bool>,
+    video_audio_kbps: Option<u32>,
 }
 
 enum WorkerMsg {
@@ -76,6 +79,11 @@ struct ConverterApp {
     crf: u32,
     vbitrate: u32,
     preset: String,
+    video_width: String,
+    video_height: String,
+    video_fps: String,
+    video_audio_bitrate: Option<u32>,
+    video_sample_rate: Option<u32>,
     video_max_size: String,
 
     quality_auto: bool,
@@ -125,6 +133,11 @@ impl ConverterApp {
             crf: 23,
             vbitrate: 2000,
             preset: "medium".into(),
+            video_width: String::new(),
+            video_height: String::new(),
+            video_fps: String::new(),
+            video_audio_bitrate: None,
+            video_sample_rate: None,
             video_max_size: String::new(),
             quality_auto: true,
             quality: 92,
@@ -328,6 +341,10 @@ impl ConverterApp {
             }
             "video" => {
                 self.auto_hints.video_crf = Some(engine::auto_crf(&path));
+                self.auto_hints.video_shape = probe::video_shape(&path);
+                self.auto_hints.video_has_audio = probe::probe_streams(&path).1;
+                self.auto_hints.video_audio_kbps =
+                    Some(engine::default_video_audio_kbps(&path, &self.target));
             }
             "image" => {
                 self.auto_hints.image_quality = Some(engine::auto_quality(&path));
@@ -408,6 +425,7 @@ impl ConverterApp {
                 self.crf = defaults.crf.unwrap_or(23).clamp(0, 51);
                 self.rate_control_cbr = defaults.vbitrate.is_some();
                 self.vbitrate = defaults.vbitrate.unwrap_or(2000).max(50);
+                self.apply_video_settings(&defaults);
                 self.preset = defaults.preset.unwrap_or_else(|| "medium".into());
             }
             "image" => {
@@ -417,6 +435,15 @@ impl ConverterApp {
             }
             _ => {}
         }
+    }
+
+    fn apply_video_settings(&mut self, options: &Options) {
+        let text = |value: Option<u32>| value.map(|value| value.to_string()).unwrap_or_default();
+        self.video_width = text(options.width);
+        self.video_height = text(options.height);
+        self.video_fps = options.fps.map(engine::format_number).unwrap_or_default();
+        self.video_audio_bitrate = options.bitrate;
+        self.video_sample_rate = options.sample_rate;
     }
 
     fn apply_preset(&mut self, index: usize) {
@@ -448,6 +475,7 @@ impl ConverterApp {
                 if let Some(name) = &options.preset {
                     self.preset = name.clone();
                 }
+                self.apply_video_settings(options);
                 self.video_max_size = max_size_text(options);
             }
             "image" => {
@@ -487,11 +515,29 @@ impl ConverterApp {
             .unwrap_or(false)
     }
 
+    /// What has to be corrected before converting, if anything.
+    fn invalid_setting(&self) -> Option<&'static str> {
+        if self.max_size_invalid() {
+            return Some("Fix the max file size to continue.");
+        }
+        if self.option_category(&self.target) == "Video" {
+            if parse_pixels(&self.video_width, engine::MAX_VIDEO_WIDTH).is_err()
+                || parse_pixels(&self.video_height, engine::MAX_VIDEO_HEIGHT).is_err()
+            {
+                return Some("Fix the video size to continue.");
+            }
+            if parse_fps(&self.video_fps).is_err() {
+                return Some("Fix the frame rate to continue.");
+            }
+        }
+        None
+    }
+
     fn can_convert(&self) -> bool {
         !self.busy
             && !self.target.is_empty()
             && self.convertible_count() > 0
-            && !self.max_size_invalid()
+            && self.invalid_setting().is_none()
     }
 
     fn collect_options(&self) -> Options {
@@ -509,6 +555,17 @@ impl ConverterApp {
                     options.vbitrate = Some(self.vbitrate.max(50));
                 } else if !self.crf_auto {
                     options.crf = Some(self.crf.min(51));
+                }
+                options.width = parse_pixels(&self.video_width, engine::MAX_VIDEO_WIDTH)
+                    .ok()
+                    .flatten();
+                options.height = parse_pixels(&self.video_height, engine::MAX_VIDEO_HEIGHT)
+                    .ok()
+                    .flatten();
+                options.fps = parse_fps(&self.video_fps).ok().flatten();
+                if self.target != "gif" {
+                    options.bitrate = self.video_audio_bitrate;
+                    options.sample_rate = self.video_sample_rate;
                 }
                 options.max_size = parse_max_size(&self.video_max_size);
             }
@@ -542,7 +599,7 @@ impl ConverterApp {
             });
             return;
         }
-        if self.max_size_invalid() {
+        if self.invalid_setting().is_some() {
             return;
         }
 
@@ -957,13 +1014,31 @@ impl ConverterApp {
                     );
                     return;
                 }
-                ui.add_enabled_ui(!self.busy, |ui| {
-                    egui::Grid::new("options_grid")
-                        .num_columns(2)
-                        .spacing([18.0, 8.0])
-                        .min_col_width(104.0)
-                        .show(ui, |ui| self.options_rows(ui, &palette));
-                });
+                // Scrolls in a short window instead of covering the footer.
+                let footer = egui::containers::panel::PanelState::load(
+                    ui.ctx(),
+                    egui::Id::new("footer_panel"),
+                )
+                .map_or(110.0, |state| state.rect.height());
+                let room = ui.ctx().screen_rect().bottom() - ui.cursor().top() - footer - 110.0;
+                // A bar that only shows on hover would hide that there is more.
+                ui.spacing_mut().scroll = egui::style::ScrollStyle {
+                    bar_width: 6.0,
+                    ..egui::style::ScrollStyle::solid()
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt("options_scroll")
+                    .max_height(room.max(80.0))
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(!self.busy, |ui| {
+                            egui::Grid::new("options_grid")
+                                .num_columns(2)
+                                .spacing([18.0, 8.0])
+                                .min_col_width(104.0)
+                                .show(ui, |ui| self.options_rows(ui, &palette));
+                        });
+                        ui.set_min_width(ui.available_width());
+                    });
 
                 let hint = match self
                     .option_category(&self.target)
@@ -1114,20 +1189,7 @@ impl ConverterApp {
         });
         ui.end_row();
 
-        ui.label("Sample rate");
-        egui::ComboBox::from_id_salt("sample_rate_combo")
-            .selected_text(match self.sample_rate {
-                None => "Keep source".to_string(),
-                Some(hz) => khz(hz),
-            })
-            .width(140.0)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.sample_rate, None, "Keep source");
-                for hz in engine::AUDIO_SAMPLE_RATES {
-                    ui.selectable_value(&mut self.sample_rate, Some(*hz), khz(*hz));
-                }
-            });
-        ui.end_row();
+        sample_rate_row(ui, &mut self.sample_rate, &self.target, palette);
 
         max_size_row(ui, &mut self.audio_max_size, palette);
     }
@@ -1177,7 +1239,125 @@ impl ConverterApp {
             .on_hover_text("Slower presets give smaller files at the same quality.");
         ui.end_row();
 
+        self.video_size_row(ui, palette);
+        self.frame_rate_row(ui, palette);
+        if self.target != "gif" {
+            self.video_audio_row(ui, palette);
+            sample_rate_row(ui, &mut self.video_sample_rate, &self.target, palette);
+        }
+
         max_size_row(ui, &mut self.video_max_size, palette);
+    }
+
+    fn video_size_row(&mut self, ui: &mut Ui, palette: &Palette) {
+        ui.label("Video size");
+        ui.horizontal(|ui| {
+            let width = parse_pixels(&self.video_width, engine::MAX_VIDEO_WIDTH);
+            let height = parse_pixels(&self.video_height, engine::MAX_VIDEO_HEIGHT);
+            setting_edit(ui, &mut self.video_width, "Width", width.is_err(), palette)
+                .on_hover_text("1 to 7680 pixels. Leave empty to keep the source or its shape.");
+            ui.label(RichText::new("×").color(palette.muted));
+            setting_edit(
+                ui,
+                &mut self.video_height,
+                "Height",
+                height.is_err(),
+                palette,
+            )
+            .on_hover_text("1 to 4320 pixels. Leave empty to keep the source or its shape.");
+            ui.label(RichText::new("px").color(palette.muted));
+            let (text, color) = match (width, height) {
+                (Err(()), _) => ("Width must be 1 to 7680".to_string(), palette.error),
+                (_, Err(())) => ("Height must be 1 to 4320".to_string(), palette.error),
+                (Ok(None), Ok(None)) => (
+                    match self.auto_hints.video_shape {
+                        Some(shape) => {
+                            format!("Keeps source ({} × {})", shape.width, shape.height)
+                        }
+                        None => "Keeps source".to_string(),
+                    },
+                    palette.muted,
+                ),
+                (Ok(Some(_)), Ok(None)) => ("Height follows the source".into(), palette.muted),
+                (Ok(None), Ok(Some(_))) => ("Width follows the source".into(), palette.muted),
+                (Ok(Some(_)), Ok(Some(_))) => (
+                    "Black bars are added if the shape differs".into(),
+                    palette.muted,
+                ),
+            };
+            ui.label(RichText::new(text).color(color));
+        });
+        ui.end_row();
+    }
+
+    fn frame_rate_row(&mut self, ui: &mut Ui, palette: &Palette) {
+        let gif = self.target == "gif";
+        ui.label("Frame rate");
+        ui.horizontal(|ui| {
+            let fps = parse_fps(&self.video_fps);
+            setting_edit(
+                ui,
+                &mut self.video_fps,
+                if gif { "15" } else { "Source" },
+                fps.is_err(),
+                palette,
+            )
+            .on_hover_text("1 to 120 frames per second. Decimals such as 23.976 also work.");
+            ui.label(RichText::new("fps").color(palette.muted));
+            let (text, color) = match (fps, self.auto_hints.video_shape) {
+                (Err(()), _) => ("Use a number from 1 to 120".to_string(), palette.error),
+                (Ok(Some(fps)), _) if gif && fps > engine::GIF_MAX_FPS => (
+                    format!("GIF plays at up to {} fps", engine::GIF_MAX_FPS),
+                    palette.muted,
+                ),
+                (Ok(None), Some(probe::VideoShape { fps: Some(fps), .. })) if !gif => (
+                    format!(
+                        "Keeps source ({} fps)",
+                        engine::format_number((fps * 100.0).round() / 100.0)
+                    ),
+                    palette.muted,
+                ),
+                (Ok(None), _) if !gif => ("Keeps source".into(), palette.muted),
+                _ => (String::new(), palette.muted),
+            };
+            ui.label(RichText::new(text).color(color));
+        });
+        ui.end_row();
+    }
+
+    fn video_audio_row(&mut self, ui: &mut Ui, palette: &Palette) {
+        ui.label("Audio quality");
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("video_audio_combo")
+                .selected_text(match self.video_audio_bitrate {
+                    None => "Match source".to_string(),
+                    Some(rate) => format!("{rate} kbps"),
+                })
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.video_audio_bitrate, None, "Match source");
+                    for rate in engine::VIDEO_AUDIO_BITRATE_OPTIONS {
+                        ui.selectable_value(
+                            &mut self.video_audio_bitrate,
+                            Some(*rate),
+                            format!("{rate} kbps"),
+                        );
+                    }
+                });
+            let hint = if self.auto_hints.video_has_audio == Some(false) {
+                "This video has no sound".to_string()
+            } else if let (None, Some(rate)) =
+                (self.video_audio_bitrate, self.auto_hints.video_audio_kbps)
+            {
+                format!("{rate} kbps")
+            } else if self.target == "webm" && self.video_audio_bitrate > Some(256) {
+                "WEBM uses up to 256 kbps".to_string()
+            } else {
+                String::new()
+            };
+            ui.label(RichText::new(hint).color(palette.muted));
+        });
+        ui.end_row();
     }
 
     fn image_rows(&mut self, ui: &mut Ui, palette: &Palette) {
@@ -1386,8 +1566,8 @@ impl ConverterApp {
     }
 
     fn ready_text(&self, palette: &Palette) -> (String, egui::Color32) {
-        if self.max_size_invalid() {
-            return ("Fix the max file size to continue.".into(), palette.error);
+        if let Some(problem) = self.invalid_setting() {
+            return (problem.into(), palette.error);
         }
         if self.files.is_empty() {
             return ("No files added yet.".into(), palette.muted);
@@ -1589,6 +1769,48 @@ fn file_row(
     }
 
     response.on_hover_text(entry.path.display().to_string())
+}
+
+fn setting_edit(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    invalid: bool,
+    palette: &Palette,
+) -> egui::Response {
+    let mut edit = egui::TextEdit::singleline(value)
+        .desired_width(60.0)
+        .hint_text(hint);
+    if invalid {
+        edit = edit.text_color(palette.error);
+    }
+    ui.add(edit)
+}
+
+fn sample_rate_row(ui: &mut Ui, value: &mut Option<u32>, target: &str, palette: &Palette) {
+    ui.label("Sample rate");
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("sample_rate_combo")
+            .selected_text(match value {
+                None => "Keep source".to_string(),
+                Some(hz) => khz(*hz),
+            })
+            .width(140.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(value, None, "Keep source");
+                for hz in engine::AUDIO_SAMPLE_RATES {
+                    ui.selectable_value(value, Some(*hz), khz(*hz));
+                }
+            });
+        if let Some(hz) = *value {
+            let used = engine::codec_sample_rate(target, hz);
+            if used != hz {
+                let hint = format!("{} uses {}", target.to_ascii_uppercase(), khz(used));
+                ui.label(RichText::new(hint).color(palette.muted));
+            }
+        }
+    });
+    ui.end_row();
 }
 
 fn max_size_row(ui: &mut Ui, value: &mut String, palette: &Palette) {
@@ -1845,11 +2067,34 @@ fn parse_max_size(text: &str) -> Option<f64> {
     Some(value * multiplier / 1_000_000.0)
 }
 
+/// An empty field keeps the source value; `Err` marks a number out of range.
+fn parse_pixels(text: &str, max: u32) -> Result<Option<u32>, ()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match text.parse::<u32>() {
+        Ok(value) if (1..=max).contains(&value) => Ok(Some(value)),
+        _ => Err(()),
+    }
+}
+
+fn parse_fps(text: &str) -> Result<Option<f64>, ()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match text.replace(',', ".").parse::<f64>() {
+        Ok(value) if (1.0..=engine::MAX_FPS).contains(&value) => Ok(Some(value)),
+        _ => Err(()),
+    }
+}
+
 pub fn run_gui(paths: Vec<PathBuf>) -> eframe::Result<()> {
     let icon =
         eframe::icon_data::from_png_bytes(include_bytes!("../assets/fileconverter-256.png")).ok();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([720.0, 800.0])
+        .with_inner_size([720.0, 900.0])
         .with_min_inner_size([600.0, 600.0])
         .with_title("File Converter")
         .with_app_id("fileconverter");
@@ -1881,6 +2126,19 @@ mod tests {
         assert!((parse_max_size("1024 MiB").unwrap() - 1073.741824).abs() < 1e-6);
         assert_eq!(parse_max_size(""), None);
         assert_eq!(parse_max_size("0"), None);
+    }
+
+    #[test]
+    fn video_fields_accept_empty_and_reject_out_of_range() {
+        assert_eq!(parse_pixels(" ", 7680), Ok(None));
+        assert_eq!(parse_pixels("1280", 7680), Ok(Some(1280)));
+        assert_eq!(parse_pixels("7681", 7680), Err(()));
+        assert_eq!(parse_pixels("0", 7680), Err(()));
+        assert_eq!(parse_pixels("12a", 7680), Err(()));
+        assert_eq!(parse_fps(""), Ok(None));
+        assert_eq!(parse_fps("29,97"), Ok(Some(29.97)));
+        assert_eq!(parse_fps("121"), Err(()));
+        assert_eq!(parse_fps("nan"), Err(()));
     }
 
     #[test]

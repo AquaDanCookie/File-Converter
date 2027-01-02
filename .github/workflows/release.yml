@@ -83,6 +83,10 @@ jobs:
           ffmpeg -v error -f lavfi -i sine=duration=2 tone.wav
           "$bin" tone.wav --to mp3
           test -s tone.mp3
+          ffmpeg -v error -f lavfi -i testsrc=duration=2:size=320x240 -i tone.wav clip.mp4
+          "$bin" clip.mp4 --to mkv --width 160 --height 160 --fps 10 --bitrate 96 --sample-rate 32000
+          test "$(ffprobe -v error -select_streams v -show_entries stream=width,height,avg_frame_rate -of csv=p=0 clip.mkv)" = 160,160,10/1
+          test "$(ffprobe -v error -select_streams a -show_entries stream=sample_rate -of csv=p=0 clip.mkv)" = 32000
           "$bin" --list-formats
           code=0
           LIBGL_ALWAYS_SOFTWARE=1 timeout 15 xvfb-run -a "$bin" --gui || code=$?
@@ -125,6 +129,9 @@ jobs:
           Check 'wildcard audio batch' ((Test-Path one.mp3) -and (Test-Path two.mp3))
           & $cli clip.mp4 --to webm --max-size 1
           Check 'two-pass video' ((Get-Item clip.webm).Length -lt 1000000)
+          & $cli clip.mp4 --to avi --width 160 --height 160 --fps 10
+          $shape = ffprobe -v error -show_entries stream=width,height,avg_frame_rate -of csv=p=0 clip.avi
+          Check "video size and frame rate ($shape)" ("$shape".Trim() -eq '160,160,10/1')
           & $cli photo.png --to jpg --scale 50
           Check 'image' (Test-Path photo.jpg)
           & $cli photo.png --to pdf

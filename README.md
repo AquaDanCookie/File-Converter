@@ -19,6 +19,10 @@
   <img src="screenshots/File-Converter.png?v=4" alt="File Converter main window">
 </p>
 
+<p align="center">
+  <img src="screenshots/Video-Settings.png" alt="Video size, frame rate and audio settings for a video">
+</p>
+
 ---
 
 ## Features
@@ -35,6 +39,8 @@
   - Audio bitrate is matched to each source file.
   - WAV/PCM files work even when `ffprobe` omits the stream bitrate.
   - Video CRF and image quality can also follow the source.
+- **Video settings**: change the size, frame rate, audio quality and audio
+  sample rate of a video.
 - **Strict maximum file size**:
   - The final output is checked after encoding.
   - Bitrate, sample rate, image quality, or image scale are reduced as needed.
@@ -182,6 +188,9 @@ fileconverter clip.mp4 --to webm
 # Audio to MP3, using automatic source-matched quality
 fileconverter song.wav --to mp3
 
+# Smaller video: 720 pixels high, 30 fps, 128 kbps audio
+fileconverter clip.mp4 --to mp4 --height 720 --fps 30 --bitrate 128
+
 # Image conversion with explicit options
 fileconverter photo.png --to jpg --scale 80 --quality 85
 
@@ -204,8 +213,11 @@ fileconverter *.wav --to flac --outdir ~/Music/converted
 | --- | --- |
 | `--to <FORMAT>` | Target format. Without it, the GUI opens. |
 | `--max-size <MB>` | Hard output limit in decimal megabytes. |
-| `--bitrate <K>` | Audio bitrate in kbps. Defaults to auto. |
+| `--bitrate <K>` | Audio bitrate in kbps, also for the sound of a video. Defaults to auto. |
 | `--sample-rate <HZ>` | Resample audio, for example `48000`. |
+| `--width <PX>` | Video width, 1 to 7680. |
+| `--height <PX>` | Video height, 1 to 4320. |
+| `--fps <N>` | Video frame rate, 1 to 120. Defaults to the source. |
 | `--crf <N>` | Video CRF from 0 to 51. Lower is better. Defaults to auto. |
 | `--preset <NAME>` | Video encoder preset, from `ultrafast` to `veryslow`. |
 | `--vbitrate <K>` | Video bitrate in kbps. Overrides CRF. |
@@ -217,6 +229,21 @@ fileconverter *.wav --to flac --outdir ~/Music/converted
 | `--list-formats` | Print supported conversions and exit. |
 
 Use `fileconverter --help` for the complete list.
+
+## Video settings
+
+These work for MP4, MKV, WebM, OGV, AVI and GIF output. Anything you leave empty
+stays as it is in the source.
+
+- **Size:** with only a width or only a height, the other one follows the source
+  shape. With both, the video gets exactly that size, and black bars fill the
+  rest if the shape differs. Odd numbers are rounded up to even ones, except for
+  GIF, because the video formats need that.
+- **Frame rate:** 1 to 120 fps. `23.976`, `29.97` and `59.94` give the exact
+  broadcast rates. GIFs use 15 fps unless you choose another, up to 50.
+- **Audio quality and sample rate:** a format that does not support the chosen
+  value uses the closest one it has. WebM sound, for example, is always 8, 12,
+  16, 24 or 48 kHz and at most 256 kbps. GIF has no sound.
 
 ## Automatic quality
 
@@ -256,7 +283,8 @@ Notes:
   output is accepted when it already fits; if it is over the limit, the app
   reports an error because lossless output cannot be shrunk by lowering a
   bitrate.
-- Video: the total budget is split between video and audio, and the result is
+- Video: the total budget is split between video and audio (a chosen audio
+  quality is lowered if it would take more than half), and the result is
   encoded in two passes so the available bits are spread evenly across the
   whole clip. Frame dropping is disabled, so the output does not develop
   stutters or cut-outs. MP4, MKV, WebM, OGV, and AVI work with the
@@ -292,6 +320,17 @@ Presets and category defaults live in:
 The file contains defaults for audio, video, image, and document conversions,
 plus user presets. `null` means automatic source matching. Edit the file and
 press **Reload** in the GUI to apply changes.
+
+For example, a preset for small 720p videos:
+
+```json
+{
+  "name": "MP4 720p 30 fps",
+  "category": "video",
+  "format": "mp4",
+  "options": { "height": 720, "fps": 30, "bitrate": 128, "sample_rate": 44100 }
+}
+```
 
 To regenerate the default file:
 

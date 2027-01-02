@@ -47,7 +47,19 @@ struct Cli {
     #[arg(long, value_name = "K")]
     vbitrate: Option<u32>,
 
-    /// Audio bitrate in kbps (128/192/256/320; default: auto)
+    /// Video width in pixels, 1-7680; alone it keeps the aspect ratio
+    #[arg(long, value_name = "PX", value_parser = clap::value_parser!(u32).range(1..=engine::MAX_VIDEO_WIDTH as i64))]
+    width: Option<u32>,
+
+    /// Video height in pixels, 1-4320; alone it keeps the aspect ratio
+    #[arg(long, value_name = "PX", value_parser = clap::value_parser!(u32).range(1..=engine::MAX_VIDEO_HEIGHT as i64))]
+    height: Option<u32>,
+
+    /// Video frame rate, 1-120 (GIF: up to 50, default 15)
+    #[arg(long, value_name = "N", value_parser = parse_fps)]
+    fps: Option<f64>,
+
+    /// Audio bitrate in kbps, also for the sound of a video (default: auto)
     #[arg(long, value_name = "K")]
     bitrate: Option<u32>,
 
@@ -56,7 +68,7 @@ struct Cli {
     sample_rate: Option<u32>,
 
     /// Fit the output under this many MB (decimal; needs a duration for
-    /// audio/video; overrides --bitrate/--vbitrate)
+    /// audio/video; lowers --bitrate/--vbitrate as needed)
     #[arg(long = "max-size", value_name = "MB")]
     max_size: Option<f64>,
 
@@ -82,6 +94,13 @@ struct Cli {
 
     #[arg(long = "write-default-presets", hide = true)]
     write_default_presets: bool,
+}
+
+fn parse_fps(text: &str) -> Result<f64, String> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|fps| (1.0..=engine::MAX_FPS).contains(fps))
+        .ok_or_else(|| format!("use a number from 1 to {}", engine::MAX_FPS))
 }
 
 fn percent_decode(text: &str) -> String {
@@ -139,6 +158,15 @@ fn apply_cli_options(options: &mut presets::Options, cli: &Cli) {
     }
     if let Some(vbitrate) = cli.vbitrate {
         options.vbitrate = Some(vbitrate);
+    }
+    if let Some(width) = cli.width {
+        options.width = Some(width);
+    }
+    if let Some(height) = cli.height {
+        options.height = Some(height);
+    }
+    if let Some(fps) = cli.fps {
+        options.fps = Some(fps);
     }
     if let Some(bitrate) = cli.bitrate {
         options.bitrate = Some(bitrate);
@@ -351,6 +379,23 @@ mod tests {
                 PathBuf::from("/tmp/My File.wav")
             );
             assert_eq!(resolve("/tmp/plain.wav"), PathBuf::from("/tmp/plain.wav"));
+        }
+    }
+
+    #[test]
+    fn video_settings_are_range_checked() {
+        let parse = |flag, value| Cli::try_parse_from(["fileconverter", "a.mp4", flag, value]);
+        assert_eq!(parse("--width", "7680").unwrap().width, Some(7680));
+        assert_eq!(parse("--fps", "23.976").unwrap().fps, Some(23.976));
+        for (flag, value) in [
+            ("--width", "0"),
+            ("--width", "7681"),
+            ("--height", "4321"),
+            ("--fps", "0"),
+            ("--fps", "121"),
+            ("--fps", "nan"),
+        ] {
+            assert!(parse(flag, value).is_err(), "{flag} {value}");
         }
     }
 

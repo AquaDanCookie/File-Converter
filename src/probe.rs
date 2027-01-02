@@ -191,6 +191,63 @@ pub fn video_bitrate_bps(path: &Path) -> Option<f64> {
     container_bit_rate(&value)
 }
 
+/// Sample rate and channel count of the first audio stream.
+pub fn audio_layout(path: &Path) -> Option<(u32, u32)> {
+    let value = probe_json(path)?;
+    let stream = streams(&value)
+        .iter()
+        .find(|stream| stream.get("codec_type").and_then(Value::as_str) == Some("audio"))?;
+    let rate = positive(stream.get("sample_rate"))?;
+    let channels = positive(stream.get("channels"))?;
+    Some((rate as u32, channels as u32))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoShape {
+    pub width: u32,
+    pub height: u32,
+    pub fps: Option<f64>,
+}
+
+/// Size and frame rate as a player shows them, or `None`.
+pub fn video_shape(path: &Path) -> Option<VideoShape> {
+    let value = probe_json(path)?;
+    streams(&value).iter().find_map(stream_shape)
+}
+
+fn ratio(value: Option<&Value>, separator: char) -> Option<f64> {
+    let (top, bottom) = value?.as_str()?.split_once(separator)?;
+    let result = top.parse::<f64>().ok()? / bottom.parse::<f64>().ok()?;
+    (result.is_finite() && result > 0.0).then_some(result)
+}
+
+fn stream_shape(stream: &Value) -> Option<VideoShape> {
+    if stream.get("codec_type").and_then(Value::as_str) != Some("video") {
+        return None;
+    }
+    // DVDs store non-square pixels and phones store a rotation flag.
+    let pixel = ratio(stream.get("sample_aspect_ratio"), ':').unwrap_or(1.0);
+    let width = (positive(stream.get("width"))? * pixel).round() as u32;
+    let height = positive(stream.get("height"))? as u32;
+    let turned = stream
+        .get("side_data_list")
+        .and_then(Value::as_array)
+        .and_then(|list| list.iter().find_map(|data| number(data.get("rotation"))))
+        .map(|degrees| (degrees.abs() % 180.0 - 90.0).abs() < 1.0)
+        .unwrap_or(false);
+    let (width, height) = if turned {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    Some(VideoShape {
+        width,
+        height,
+        fps: ratio(stream.get("avg_frame_rate"), '/')
+            .or_else(|| ratio(stream.get("r_frame_rate"), '/')),
+    })
+}
+
 /// Index of the album-cover (attached picture) video stream, or `None`.
 pub fn attached_picture(path: &Path) -> Option<u32> {
     let value = probe_json(path)?;
@@ -271,6 +328,26 @@ mod tests {
             "channels": 2
         });
         assert_eq!(stream_bit_rate(&stream), Some(2_304_000.0));
+    }
+
+    #[test]
+    fn video_shape_follows_rotation_and_pixel_shape() {
+        let phone = json!({
+            "codec_type": "video", "width": 1920, "height": 1080,
+            "avg_frame_rate": "30000/1001",
+            "side_data_list": [{"rotation": -90}]
+        });
+        let shape = stream_shape(&phone).unwrap();
+        assert_eq!((shape.width, shape.height), (1080, 1920));
+        assert!((shape.fps.unwrap() - 29.97).abs() < 0.01);
+
+        let dvd = json!({
+            "codec_type": "video", "width": 720, "height": 576,
+            "sample_aspect_ratio": "64:45", "avg_frame_rate": "0/0"
+        });
+        let shape = stream_shape(&dvd).unwrap();
+        assert_eq!((shape.width, shape.height), (1024, 576));
+        assert_eq!(shape.fps, None);
     }
 
     #[test]

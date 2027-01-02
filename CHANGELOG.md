@@ -1,5 +1,29 @@
 # Changelog
 
+## [2.3.0] (2027-01-02)
+
+### Added
+
+- Video size: set a width, a height or both. One of them keeps the aspect
+  ratio; both give that exact size, with black bars if the shape differs.
+- Frame rate from 1 to 120 fps, including 23.976 and 29.97. GIFs go up to 50.
+- Audio quality and sample rate for the sound of a video.
+- The same settings on the command line: `--width`, `--height`, `--fps`,
+  `--bitrate` and `--sample-rate`. They can also be saved in presets.
+
+### Changed
+
+- `--bitrate` now also sets the audio bitrate of videos. Before, it was ignored
+  for them.
+- The window is a little taller, and its options scroll when they do not fit.
+
+### Fixed
+
+- GIF to WEBM works again with current ffmpeg versions and keeps transparency.
+- MP3, OGG and AVI no longer fail with an 88.2 or 96 kHz sample rate. They use
+  48 kHz, the highest these formats take here.
+- Mono recordings convert to OGG instead of failing at high bitrates.
+
 ## [2.2.0] (2026-12-28)
 
 ### Added

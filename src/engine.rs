@@ -56,6 +56,19 @@ pub type ProgressFn = dyn Fn(f64, String) + Send + Sync;
 pub const AUDIO_BITRATE_OPTIONS: &[u32] = &[128, 192, 256, 320];
 pub const AUDIO_SAMPLE_RATES: &[u32] =
     &[8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000];
+/// Audio bitrates offered for the sound of a video.
+pub const VIDEO_AUDIO_BITRATE_OPTIONS: &[u32] = &[64, 96, 128, 160, 192, 256, 320];
+pub const MAX_VIDEO_WIDTH: u32 = 7680;
+pub const MAX_VIDEO_HEIGHT: u32 = 4320;
+pub const MAX_FPS: f64 = 120.0;
+/// What libvpx-vp9 encodes. Without this list ffmpeg picks an RGB format for
+/// GIFs and other RGB sources, which the encoder then refuses.
+const VP9_PIXEL_FORMATS: &str = "format=yuv420p|yuva420p|yuv422p|yuv440p|yuv444p|\
+     yuv420p10le|yuv422p10le|yuv440p10le|yuv444p10le|\
+     yuv420p12le|yuv422p12le|yuv440p12le|yuv444p12le";
+const GIF_DEFAULT_FPS: f64 = 15.0;
+/// Browsers play GIFs with shorter frame delays than this in slow motion.
+pub const GIF_MAX_FPS: f64 = 50.0;
 pub const VIDEO_PRESETS: &[&str] = &[
     "ultrafast",
     "superfast",
@@ -580,6 +593,11 @@ pub fn quality_options(
             vbitrate: defaults.vbitrate,
             crf: defaults.crf,
             preset: Some(defaults.preset.clone().unwrap_or_else(|| "medium".into())),
+            width: defaults.width,
+            height: defaults.height,
+            fps: defaults.fps,
+            bitrate: defaults.bitrate,
+            sample_rate: defaults.sample_rate,
             max_size: defaults.max_size,
             ..Options::default()
         },
@@ -673,12 +691,135 @@ fn ffmpeg_progress_feed<'a>(
     }
 }
 
-fn libopus_rate(rate: u32) -> u32 {
-    let rates = [8000, 12000, 16000, 24000, 48000];
+/// Closest sample rate the target's audio encoder accepts.
+pub fn codec_sample_rate(target: &str, rate: u32) -> u32 {
+    let rates: &[u32] = match target {
+        "opus" | "webm" => &[8000, 12000, 16000, 24000, 48000],
+        "mp3" | "avi" => &[8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000],
+        // libvorbis has no bitrate modes above 48 kHz.
+        "ogg" | "ogv" => return rate.min(48000),
+        _ => return rate,
+    };
     rates
-        .into_iter()
-        .min_by_key(|candidate| ((*candidate as i64 - rate as i64).abs(), *candidate))
-        .unwrap_or(48000)
+        .iter()
+        .copied()
+        .min_by_key(|candidate| (candidate.abs_diff(rate), *candidate))
+        .unwrap_or(rate)
+}
+
+/// Keep a bitrate inside what the target's audio encoder accepts. libvorbis
+/// and libopus refuse to start otherwise; the others adjust it themselves.
+fn codec_bitrate(target: &str, kbps: u32, sample_rate: u32, channels: u32) -> u32 {
+    match target {
+        "opus" | "webm" => kbps.min(256),
+        "ogg" | "ogv" => {
+            let per_channel = match sample_rate {
+                0..=9_000 => 37,
+                9_001..=15_000 => 48,
+                15_001..=26_000 => 80,
+                26_001..=40_000 => 160,
+                _ => 240,
+            };
+            // Surround sound also has a minimum.
+            let lowest = match (channels, sample_rate) {
+                (0..=2, _) | (_, 0..=9_000) => 0,
+                (_, 26_001..=40_000) => 32 * channels,
+                _ => 16 * channels,
+            };
+            kbps.min(per_channel * channels).max(lowest)
+        }
+        _ => kbps,
+    }
+}
+
+/// `-ar` and `-b:a` arguments the target's encoder accepts.
+fn audio_rate_args(
+    source: &Path,
+    target: &str,
+    kbps: Option<u32>,
+    sample_rate: Option<u32>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut sample_rate = sample_rate.map(|rate| codec_sample_rate(target, rate));
+    let mut layout = None;
+    if matches!(target, "ogg" | "ogv") {
+        layout = probe::audio_layout(source);
+        if sample_rate.is_none() {
+            sample_rate = layout
+                .map(|(rate, _)| rate)
+                .filter(|rate| *rate > 48000)
+                .map(|rate| codec_sample_rate(target, rate));
+        }
+    }
+    if let Some(rate) = sample_rate {
+        args.extend(["-ar".into(), rate.to_string()]);
+    }
+    if let Some(kbps) = kbps {
+        let (source_rate, channels) = layout.unwrap_or((48000, 2));
+        let kbps = codec_bitrate(target, kbps, sample_rate.unwrap_or(source_rate), channels);
+        args.extend(["-b:a".into(), format!("{kbps}k")]);
+    }
+    args
+}
+
+/// ffmpeg frame rate; 23.976, 29.97 and friends become the exact NTSC rates.
+fn fps_arg(fps: f64) -> String {
+    let fps = fps.clamp(1.0, MAX_FPS);
+    let whole = fps.ceil();
+    if fps.fract() > 0.0 && (whole / 1.001 - fps).abs() < 0.006 {
+        format!("{}/1001", whole as u32 * 1000)
+    } else {
+        format_number(fps)
+    }
+}
+
+/// Filters for the requested frame rate and size, without distorting the
+/// picture: one dimension derives the other, and both together add black bars
+/// when the shape differs. `dar` accounts for non-square source pixels.
+fn video_filters(target: &str, options: &Options) -> Vec<String> {
+    let gif = target == "gif";
+    let mut filters = Vec::new();
+    let fps = if gif {
+        Some(options.fps.unwrap_or(GIF_DEFAULT_FPS).min(GIF_MAX_FPS))
+    } else {
+        options.fps
+    };
+    if let Some(fps) = fps {
+        filters.push(format!("fps={}", fps_arg(fps)));
+    }
+
+    // 4:2:0 video needs even dimensions; GIF takes any.
+    let step = if gif { 1 } else { 2 };
+    // Theora decoders reject a picture that fits in one 16x16 block.
+    let least = if target == "ogv" { 18 } else { step };
+    let fit = |value: u32, max: u32| value.clamp(least, max).next_multiple_of(step);
+    let round = |expr: String| format!("max({least},round(({expr})/{step})*{step})");
+    let width = options.width.map(|value| fit(value, MAX_VIDEO_WIDTH));
+    let height = options.height.map(|value| fit(value, MAX_VIDEO_HEIGHT));
+    match (width, height) {
+        (Some(w), Some(h)) => {
+            let inner_w = round(format!("min({w},{h}*dar)"));
+            let inner_h = round(format!("min({h},{w}/dar)"));
+            filters.push(format!("scale=w='{inner_w}':h='{inner_h}'"));
+            filters.push("setsar=1".into());
+            filters.push(format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"));
+        }
+        (Some(w), None) => {
+            let h = round(format!("{w}/dar"));
+            filters.push(format!("scale=w={w}:h='{h}'"));
+            filters.push("setsar=1".into());
+        }
+        (None, Some(h)) => {
+            let w = round(format!("{h}*dar"));
+            filters.push(format!("scale=w='{w}':h={h}"));
+            filters.push("setsar=1".into());
+        }
+        (None, None) => {}
+    }
+    if target == "webm" {
+        filters.push(VP9_PIXEL_FORMATS.into());
+    }
+    filters
 }
 
 /// Total bitrate that fits `max_size_mb` for the source duration, in kbps.
@@ -851,8 +992,8 @@ struct VideoRatePlan {
     audio_kbps: u32,
 }
 
-/// Audio bitrate used when no size limit is set.
-fn default_video_audio_kbps(source: &Path, target: &str) -> u32 {
+/// Audio bitrate that follows the source when none is chosen.
+pub fn default_video_audio_kbps(source: &Path, target: &str) -> u32 {
     let ceiling = match target {
         "webm" => 128,
         "ogv" => 128,
@@ -881,7 +1022,9 @@ fn video_rate_plan(source: &Path, target: &str, options: &Options) -> ConvResult
         return Ok(VideoRatePlan {
             video_kbps: options.vbitrate,
             audio_kbps: if has_audio {
-                default_video_audio_kbps(source, target)
+                options
+                    .bitrate
+                    .unwrap_or_else(|| default_video_audio_kbps(source, target))
             } else {
                 0
             },
@@ -902,7 +1045,10 @@ fn video_rate_plan(source: &Path, target: &str, options: &Options) -> ConvResult
     };
     let video_min = 8.0;
 
-    let audio_kbps = if has_audio {
+    let audio_kbps = if let Some(chosen) = options.bitrate.filter(|_| has_audio) {
+        // Keep the chosen quality unless it would starve the picture.
+        (chosen as f64).min((budget * 0.5).max(audio_min)).floor() as u32
+    } else if has_audio {
         let mut audio = (budget * 0.18).clamp(audio_min, 192.0);
         if let Some(source_kbps) = probe::audio_bitrate_bps(source).map(|bps| bps / 1000.0) {
             // Do not spend far more on audio than the source itself contains.
@@ -973,26 +1119,11 @@ fn build_audio_cmd(
         .as_ref()
         .and_then(|plan| plan.sample_rate)
         .or(options.sample_rate);
-    if let Some(sample_rate) = sample_rate {
-        let rate = if target == "opus" {
-            libopus_rate(sample_rate)
-        } else {
-            sample_rate
-        };
-        cmd.extend(["-ar".into(), rate.to_string()]);
-    }
-    if lossy {
-        let mut bitrate = effective_bitrate(source, options);
-        if let Some(plan) = &plan {
-            if let Some(rate) = plan.bitrate_kbps {
-                bitrate = rate;
-            }
-        }
-        if target == "opus" {
-            bitrate = bitrate.min(256);
-        }
-        cmd.extend(["-b:a".into(), format!("{bitrate}k")]);
-    }
+    let bitrate = lossy.then(|| {
+        plan.and_then(|plan| plan.bitrate_kbps)
+            .unwrap_or_else(|| effective_bitrate(source, options))
+    });
+    cmd.extend(audio_rate_args(source, target, bitrate, sample_rate));
     cmd.extend(["-c:a".into(), codec.into(), output.to_string_lossy().into()]);
     Ok(cmd)
 }
@@ -1036,17 +1167,23 @@ fn build_video_cmd(
         "0".into(),
     ];
 
+    let filters = video_filters(target, options).join(",");
     if target == "gif" {
         cmd.extend([
             "-filter_complex".into(),
-            "[0:v]fps=15,split[a][b];[a]palettegen=max_colors=256[p];\
-             [b][p]paletteuse=dither=bayer:bayer_scale=5"
-                .into(),
+            format!(
+                "[0:v]{filters},split[a][b];[a]palettegen=max_colors=256[p];\
+                 [b][p]paletteuse=dither=bayer:bayer_scale=5"
+            ),
             "-loop".into(),
             "0".into(),
             output.to_string_lossy().into(),
         ]);
         return Ok(cmd);
+    }
+
+    if !filters.is_empty() {
+        cmd.extend(["-vf".into(), filters]);
     }
 
     if target != "mkv" {
@@ -1148,15 +1285,6 @@ fn build_video_cmd(
         } else {
             options.sample_rate
         };
-        if let Some(sample_rate) = sample_rate {
-            let rate = if target == "webm" {
-                libopus_rate(sample_rate)
-            } else {
-                sample_rate
-            };
-            cmd.extend(["-ar".into(), rate.to_string()]);
-        }
-
         let audio_codec = match target {
             "mp4" | "mkv" => "aac",
             "webm" => "libopus",
@@ -1164,12 +1292,13 @@ fn build_video_cmd(
             "avi" => "libmp3lame",
             _ => "aac",
         };
-        cmd.extend([
-            "-c:a".into(),
-            audio_codec.into(),
-            "-b:a".into(),
-            format!("{audio_kbps}k"),
-        ]);
+        cmd.extend(["-c:a".into(), audio_codec.into()]);
+        cmd.extend(audio_rate_args(
+            source,
+            target,
+            Some(audio_kbps),
+            sample_rate,
+        ));
     }
 
     if target == "mp4" {
@@ -2141,6 +2270,81 @@ mod tests {
         assert!(!second.iter().any(|arg| arg == "-an"));
         assert!(second.iter().any(|arg| arg == "+faststart"));
         assert!(second.iter().any(|arg| arg == "aac"));
+    }
+
+    fn arg_after<'a>(cmd: &'a [String], flag: &str) -> Option<&'a str> {
+        let index = cmd.iter().position(|arg| arg == flag)?;
+        cmd.get(index + 1).map(String::as_str)
+    }
+
+    #[test]
+    fn video_settings_are_left_alone_by_default() {
+        for target in ["mp4", "mkv", "ogv", "avi"] {
+            assert!(video_filters(target, &Options::default()).is_empty());
+        }
+        assert_eq!(
+            video_filters("webm", &Options::default()),
+            [VP9_PIXEL_FORMATS]
+        );
+        assert_eq!(video_filters("gif", &Options::default()), ["fps=15"]);
+    }
+
+    #[test]
+    fn video_settings_reach_both_passes() {
+        let source = Path::new("/tmp/nonexistent-video.mp4");
+        let output = Path::new("/tmp/output.mp4");
+        let log = Path::new("/tmp/ffmpeg-pass");
+        let options = Options {
+            vbitrate: Some(1_000),
+            width: Some(641),
+            fps: Some(30.0),
+            bitrate: Some(96),
+            sample_rate: Some(32000),
+            ..Options::default()
+        };
+        for pass in [1, 2] {
+            let cmd = build_video_cmd(source, output, "mp4", &options, Some((log, pass))).unwrap();
+            let filters = arg_after(&cmd, "-vf").unwrap();
+            assert!(filters.starts_with("fps=30,scale=w=642:"));
+        }
+        let cmd = build_video_cmd(source, output, "mp4", &options, None).unwrap();
+        assert_eq!(arg_after(&cmd, "-b:a"), Some("96k"));
+        assert_eq!(arg_after(&cmd, "-ar"), Some("32000"));
+    }
+
+    #[test]
+    fn gif_frame_rate_is_capped() {
+        let options = Options {
+            fps: Some(120.0),
+            width: Some(101),
+            ..Options::default()
+        };
+        let filters = video_filters("gif", &options);
+        assert_eq!(filters[0], "fps=50");
+        assert!(filters[1].starts_with("scale=w=101:"));
+    }
+
+    #[test]
+    fn ntsc_frame_rates_are_exact() {
+        assert_eq!(fps_arg(23.976), "24000/1001");
+        assert_eq!(fps_arg(23.98), "24000/1001");
+        assert_eq!(fps_arg(29.97), "30000/1001");
+        assert_eq!(fps_arg(59.94), "60000/1001");
+        assert_eq!(fps_arg(30.0), "30");
+        assert_eq!(fps_arg(12.5), "12.5");
+        assert_eq!(fps_arg(500.0), "120");
+    }
+
+    #[test]
+    fn audio_rates_stay_inside_codec_limits() {
+        assert_eq!(codec_sample_rate("mp3", 96000), 48000);
+        assert_eq!(codec_sample_rate("ogv", 88200), 48000);
+        assert_eq!(codec_sample_rate("webm", 44100), 48000);
+        assert_eq!(codec_sample_rate("flac", 96000), 96000);
+        assert_eq!(codec_bitrate("ogg", 320, 48000, 1), 240);
+        assert_eq!(codec_bitrate("ogg", 320, 48000, 2), 320);
+        assert_eq!(codec_bitrate("webm", 320, 48000, 2), 256);
+        assert_eq!(codec_bitrate("mp4", 320, 48000, 2), 320);
     }
 
     #[test]
